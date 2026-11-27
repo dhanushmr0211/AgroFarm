@@ -95,6 +95,9 @@ model Produce {
   status           String    @default("UPCOMING") // UPCOMING, LIVE, COMPLETED, CANCELLED
   winningBidId     String?   @unique
   sessionId        String?
+  isMarketplace    Boolean   @default(false)
+  marketplacePrice Float?
+  marketplaceListedAt DateTime?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
@@ -113,6 +116,7 @@ model Produce {
   @@index([auctionStartTime])
   @@index([auctionEndTime])
   @@index([sessionId])
+  @@index([isMarketplace])
 }
 
 model Bid {
@@ -245,10 +249,10 @@ model EscrowTransaction {
   id         String    @id @default(cuid())
   bidId      String    @unique
   amount     Float
-  status     String    @default("PENDING") // PENDING, ACCEPTED, REJECTED, RELEASED
+  status     String    @default("PENDING") // PENDING, ACCEPTED, REJECTED, RELEASED, REFUNDED
   farmerId   String
   buyerId    String
-  sessionId  String
+  sessionId  String?
   acceptedAt DateTime?
   rejectedAt DateTime?
   releasedAt DateTime?
@@ -256,13 +260,15 @@ model EscrowTransaction {
   updatedAt  DateTime  @updatedAt
 
   // Relations
-  bid     Bid            @relation(fields: [bidId], references: [id])
-  farmer  User           @relation("EscrowFarmer", fields: [farmerId], references: [id])
-  buyer   User           @relation("EscrowBuyer", fields: [buyerId], references: [id])
-  session AuctionSession @relation(fields: [sessionId], references: [id])
+  bid     Bid             @relation(fields: [bidId], references: [id])
+  farmer  User            @relation("EscrowFarmer", fields: [farmerId], references: [id])
+  buyer   User            @relation("EscrowBuyer", fields: [buyerId], references: [id])
+  session AuctionSession? @relation(fields: [sessionId], references: [id])
 
   @@index([status])
   @@index([sessionId])
+  @@index([buyerId])
+  @@index([farmerId])
 }
 
 model Transaction {

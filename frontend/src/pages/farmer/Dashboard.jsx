@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
-import { Plus, Package, DollarSign, Clock, TrendingUp, MapPin, X, Trash2, Star, Calendar, Users, Bell, CheckCircle, AlertCircle, Sprout, Landmark, XCircle, FileText, RefreshCw, Award, Check } from 'lucide-react'
+import { Plus, Package, DollarSign, Clock, TrendingUp, MapPin, X, Trash2, Star, Calendar, Users, Bell, CheckCircle, AlertCircle, Sprout, Landmark, XCircle, FileText, RefreshCw, Award, Check, Store, ShoppingBag, ShieldCheck } from 'lucide-react'
 import api from '../../api'
 import toast from 'react-hot-toast'
 import ImageUpload from '../../components/ImageUpload'
@@ -71,8 +71,15 @@ const FarmerDashboard = () => {
     minPrice: '',
     description: '',
     location: '',
-    apmcId: ''
+    apmcId: '',
+    isMarketplace: false,
+    marketplacePrice: ''
   })
+
+  // Marketplace toggle modal state
+  const [marketplaceModalProduce, setMarketplaceModalProduce] = useState(null)
+  const [marketplacePriceInput, setMarketplacePriceInput] = useState('')
+  const [isTogglingMarketplace, setIsTogglingMarketplace] = useState(false)
 
   const [loading, setLoading] = useState(false)
   const [apmcs, setApmcs] = useState([])
@@ -94,11 +101,48 @@ const FarmerDashboard = () => {
   const [myLiveSessions, setMyLiveSessions] = useState([])
   const [loadingMyLiveSessions, setLoadingMyLiveSessions] = useState(false)
 
-  const [refreshing, setRefreshing] = useState(false)
-  const [selectedProduceModal, setSelectedProduceModal] = useState(null)
+  const [farmerOrders, setFarmerOrders] = useState([])
+  const [loadingFarmerOrders, setLoadingFarmerOrders] = useState(false)
+  const [shippingModalOrder, setShippingModalOrder] = useState(null)
+  const [trackingInput, setTrackingInput] = useState('')
+  const [submittingShipment, setSubmittingShipment] = useState(false)
+
+  const fetchFarmerOrders = async () => {
+    try {
+      setLoadingFarmerOrders(true)
+      const res = await api.get('/users/orders')
+      if (res?.success) {
+        setFarmerOrders(res.data || [])
+      }
+    } catch (err) {
+      console.error('Fetch farmer orders error:', err)
+    } finally {
+      setLoadingFarmerOrders(false)
+    }
+  }
+
+  const handleMarkShipped = async (orderId) => {
+    try {
+      setSubmittingShipment(true)
+      const res = await api.put(`/users/orders/${orderId}/status`, {
+        status: 'SHIPPED',
+        trackingNumber: trackingInput || undefined
+      })
+      toast.success(res.message || 'Order marked as shipped!')
+      setShippingModalOrder(null)
+      setTrackingInput('')
+      fetchFarmerOrders()
+      refreshAll(true)
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update shipment status')
+    } finally {
+      setSubmittingShipment(false)
+    }
+  }
 
   useEffect(() => {
     refreshAll()
+    fetchFarmerOrders()
 
     // Auto-refresh every 20 seconds
     const interval = setInterval(() => {
@@ -242,6 +286,8 @@ const FarmerDashboard = () => {
         pickupLocation: newProduce.location,
         apmcId: newProduce.apmcId,
         images: JSON.stringify(uploadedImages), // Add uploaded images
+        isMarketplace: newProduce.isMarketplace || false,
+        marketplacePrice: newProduce.marketplacePrice ? parseFloat(newProduce.marketplacePrice) : (newProduce.isMarketplace ? parseFloat(newProduce.minPrice) : null),
         auctionStartTime: new Date(Date.now() + 60 * 60 * 1000).toISOString(), // 1 hour from now
         auctionEndTime: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hours from now
       }
@@ -249,7 +295,7 @@ const FarmerDashboard = () => {
       const response = await api.post('/auctions', produceData)
 
       if (response.success) {
-        toast.success('Produce listed successfully!')
+        toast.success(newProduce.isMarketplace ? 'Produce listed in Auction & Marketplace!' : 'Produce listed successfully!')
         setShowAddProduceModal(false)
         setNewProduce({
           name: '',
@@ -258,7 +304,9 @@ const FarmerDashboard = () => {
           minPrice: '',
           description: '',
           location: '',
-          apmcId: ''
+          apmcId: '',
+          isMarketplace: false,
+          marketplacePrice: ''
         })
         setUploadedImages([]) // Clear uploaded images
         fetchMyProduce() // Refresh the list
@@ -269,6 +317,39 @@ const FarmerDashboard = () => {
       toast.error(error.response?.data?.message || 'Failed to add produce')
     } finally {
       setLoading(false)
+    }
+  }
+
+  // Marketplace Handlers
+  const handleOpenMarketplaceModal = (produce) => {
+    setMarketplaceModalProduce(produce)
+    setMarketplacePriceInput(produce.marketplacePrice || produce.basePrice || '')
+  }
+
+  const handleToggleMarketplace = async (produce, explicitPrice = null, explicitStatus = null) => {
+    try {
+      setIsTogglingMarketplace(true)
+      const targetState = explicitStatus !== null ? explicitStatus : !produce.isMarketplace
+      const price = explicitPrice !== null && !isNaN(parseFloat(explicitPrice))
+        ? parseFloat(explicitPrice)
+        : (produce.marketplacePrice || produce.basePrice)
+
+      const response = await api.post(`/marketplace/${produce.id}/toggle`, {
+        isMarketplace: targetState,
+        marketplacePrice: price
+      })
+      if (response.success) {
+        toast.success(response.message || (targetState ? 'Added to Marketplace' : 'Removed from Marketplace'))
+        setMarketplaceModalProduce(null)
+        fetchMyProduce()
+      } else {
+        toast.error(response.message || 'Failed to update marketplace status')
+      }
+    } catch (error) {
+      console.error('Marketplace toggle error:', error)
+      toast.error(error.response?.data?.message || error.message || 'Failed to update marketplace status')
+    } finally {
+      setIsTogglingMarketplace(false)
     }
   }
 
@@ -529,6 +610,23 @@ const FarmerDashboard = () => {
                 Live Auctions
               </button>
               <button
+                onClick={() => {
+                  setActiveTab('orders')
+                  fetchFarmerOrders()
+                }}
+                className={`flex-shrink-0 whitespace-nowrap py-4 px-6 text-sm font-medium border-b-2 flex items-center gap-1.5 ${activeTab === 'orders'
+                  ? 'border-green-500 text-green-600'
+                  : 'border-transparent text-gray-500 hover:text-gray-700'
+                  }`}
+              >
+                <span>Orders & Fulfillment</span>
+                {farmerOrders.filter(o => o.status === 'CONFIRMED').length > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                    {farmerOrders.filter(o => o.status === 'CONFIRMED').length}
+                  </span>
+                )}
+              </button>
+              <button
                 onClick={() => setActiveTab('history')}
                 className={`flex-shrink-0 whitespace-nowrap py-4 px-6 text-sm font-medium border-b-2 ${activeTab === 'history'
                   ? 'border-green-500 text-green-600'
@@ -718,6 +816,17 @@ const FarmerDashboard = () => {
                                       {isSold ? 'SOLD' : produce.status}
                                     </span>
                                   </div>
+                                  <div className="absolute top-2.5 left-2.5">
+                                    {produce.isMarketplace ? (
+                                      <span className="text-xs font-semibold px-2 py-0.5 rounded-full shadow-sm bg-emerald-600 text-white flex items-center gap-1">
+                                        <Store size={11} /> Marketplace
+                                      </span>
+                                    ) : (
+                                      <span className="text-xs font-medium px-2 py-0.5 rounded-full shadow-sm bg-black/50 text-white backdrop-blur-xs">
+                                        Auction Only
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
                               );
                             })()}
@@ -742,6 +851,12 @@ const FarmerDashboard = () => {
                                 <span>Base Price:</span>
                                 <span className="font-medium text-green-600">₹{produce.basePrice?.toLocaleString()}</span>
                               </div>
+                              {produce.isMarketplace && (
+                                <div className="flex justify-between text-xs font-semibold text-emerald-800 bg-emerald-50 px-2 py-1 rounded">
+                                  <span className="flex items-center gap-1"><Store size={12} /> Marketplace Price:</span>
+                                  <span>₹{(produce.marketplacePrice || produce.basePrice)?.toLocaleString()}</span>
+                                </div>
+                              )}
                               <div className="flex items-center">
                                 <MapPin size={14} className="mr-1" />
                                 <span>{produce.pickupLocation}</span>
@@ -764,30 +879,54 @@ const FarmerDashboard = () => {
                             </div>
                           </div>
                           {/* Action buttons */}
-                          <div className="mt-5 pt-4 border-t border-gray-100 flex items-center justify-between px-5 pb-5">
-                            {canDelete ? (
-                              <button
-                                onClick={() => handleDeleteProduce(produce.id, produce.title)}
-                                className="text-sm flex items-center gap-1.5 text-red-600 hover:text-red-700 hover:bg-red-50 font-medium px-2.5 py-1.5 rounded-md transition-colors"
-                                title="Delete this produce listing"
-                              >
-                                <Trash2 size={15} />
-                                <span>Delete</span>
-                              </button>
-                            ) : (
-                              <span
-                                className="text-xs text-gray-400 italic"
-                                title={isLive ? 'Active in live auction' : 'Sold items cannot be deleted'}
-                              >
-                                {isLive ? 'Active in Live' : 'Sold item'}
-                              </span>
-                            )}
+                          <div className="mt-5 pt-4 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 px-5 pb-5">
+                            <div className="flex items-center gap-2">
+                              {canDelete ? (
+                                <button
+                                  onClick={() => handleDeleteProduce(produce.id, produce.title)}
+                                  className="text-xs flex items-center gap-1 text-red-600 hover:text-red-700 hover:bg-red-50 font-medium px-2 py-1.5 rounded-md transition-colors"
+                                  title="Delete this produce listing"
+                                >
+                                  <Trash2 size={13} />
+                                  <span>Delete</span>
+                                </button>
+                              ) : (
+                                <span
+                                  className="text-xs text-gray-400 italic"
+                                  title={isLive ? 'Active in live auction' : 'Sold items cannot be deleted'}
+                                >
+                                  {isLive ? 'Live Lot' : 'Sold'}
+                                </span>
+                              )}
+
+                              {/* Put to Marketplace / Manage Marketplace Button */}
+                              {!isSold ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenMarketplaceModal(produce)}
+                                  className={`text-xs flex items-center gap-1 font-semibold px-2.5 py-1.5 rounded-md transition-colors shadow-xs ${
+                                    produce.isMarketplace
+                                      ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200 border border-emerald-300'
+                                      : 'bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-300'
+                                  }`}
+                                  title={produce.isMarketplace ? 'Manage direct buy listing or price' : 'Put to Marketplace for direct buy'}
+                                >
+                                  <Store size={13} />
+                                  <span>{produce.isMarketplace ? 'In Marketplace' : 'Put to Marketplace'}</span>
+                                </button>
+                              ) : (
+                                <span className="text-xs text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
+                                  Sold Out
+                                </span>
+                              )}
+                            </div>
+
                             <button
                               type="button"
                               onClick={() => setSelectedProduceModal(produce)}
-                              className="text-sm text-green-600 hover:text-green-800 font-medium hover:underline flex items-center gap-1 cursor-pointer"
+                              className="text-xs text-green-700 hover:text-green-900 font-semibold hover:underline flex items-center gap-1 cursor-pointer ml-auto"
                             >
-                              <span>View Details</span>
+                              <span>Details</span>
                               <span>→</span>
                             </button>
                           </div>
@@ -910,6 +1049,125 @@ const FarmerDashboard = () => {
                     >
                       Browse APMC Schedule →
                     </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'orders' && (
+              <div>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
+                  <div>
+                    <h2 className="text-xl font-bold text-gray-900">Orders & Fulfillment</h2>
+                    <p className="text-sm text-gray-500 mt-1">
+                      Manage buyer orders for your sold produce lots. Mark items as shipped or confirmed; buyer confirmation instantly releases escrow funds to your wallet!
+                    </p>
+                  </div>
+                  <button
+                    onClick={fetchFarmerOrders}
+                    className="self-start sm:self-auto inline-flex items-center gap-2 px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold rounded-lg transition"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Refresh Orders
+                  </button>
+                </div>
+
+                {loadingFarmerOrders ? (
+                  <div className="text-center py-12">
+                    <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-green-600 mx-auto"></div>
+                    <p className="text-gray-500 text-sm mt-3">Loading orders...</p>
+                  </div>
+                ) : farmerOrders.length === 0 ? (
+                  <div className="text-center py-16 bg-white rounded-xl border border-gray-100">
+                    <Package className="w-16 h-16 mx-auto mb-4 text-gray-300" />
+                    <h3 className="text-lg font-bold text-gray-800 mb-1">No orders yet</h3>
+                    <p className="text-gray-500 text-sm max-w-sm mx-auto">
+                      When buyers win your auction lots, their confirmed orders and locked escrow payments will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-sm">
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full divide-y divide-gray-200">
+                        <thead className="bg-gray-50">
+                          <tr>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Lot / Item</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Buyer</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Quantity</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Sale Amount</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Order Status</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Escrow Settlement</th>
+                            <th className="px-6 py-3.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-gray-200">
+                          {farmerOrders.map((order) => {
+                            const escrowStatus = order.bid?.escrowTransaction?.status || (order.status === 'DELIVERED' ? 'RELEASED' : 'ACCEPTED')
+                            return (
+                              <tr key={order.id} className="hover:bg-gray-50 transition-colors">
+                                <td className="px-6 py-4 whitespace-nowrap">
+                                  <div className="font-semibold text-gray-900 text-sm">{order.produce?.title || 'Produce Lot'}</div>
+                                  <div className="text-xs text-gray-500">Order #{order.id.slice(-6)}</div>
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
+                                  <div className="font-medium text-gray-900">{order.buyer?.name || 'Verified Buyer'}</div>
+                                  {order.buyer?.phone && <div className="text-xs text-gray-500">{order.buyer.phone}</div>}
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
+                                  {order.quantity} {order.produce?.unit || 'kg'}
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap">
+                                  <span className="text-sm font-bold text-emerald-700">
+                                    ₹{Number(order.amount).toLocaleString('en-IN')}
+                                  </span>
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap">
+                                  <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                    order.status === 'DELIVERED'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : order.status === 'SHIPPED'
+                                        ? 'bg-blue-100 text-blue-800'
+                                        : order.status === 'CANCELLED'
+                                          ? 'bg-rose-100 text-rose-800'
+                                          : 'bg-amber-100 text-amber-800'
+                                  }`}>
+                                    {order.status}
+                                  </span>
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap">
+                                  <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                    escrowStatus === 'RELEASED'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}>
+                                    {escrowStatus === 'RELEASED' ? '✓ Credited to Wallet' : '🔒 Held in Escrow'}
+                                  </span>
+                                </td>
+                                <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                  {order.status === 'CONFIRMED' && (
+                                    <button
+                                      onClick={() => {
+                                        setShippingModalOrder(order)
+                                        setTrackingInput('')
+                                      }}
+                                      className="px-3 py-1 bg-green-600 text-white rounded-lg hover:bg-green-700 text-xs font-bold transition mr-2"
+                                    >
+                                      Ship Order
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => navigate('/wallet')}
+                                    className="text-xs text-emerald-700 hover:text-emerald-900 font-semibold"
+                                  >
+                                    Wallet →
+                                  </button>
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1366,6 +1624,38 @@ const FarmerDashboard = () => {
                   )}
                 </div>
 
+                {/* Marketplace Listing Option */}
+                <div className="p-3.5 bg-emerald-50 rounded-xl border border-emerald-200">
+                  <label className="flex items-center space-x-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newProduce.isMarketplace || false}
+                      onChange={(e) => setNewProduce({ ...newProduce, isMarketplace: e.target.checked })}
+                      className="rounded text-green-600 focus:ring-green-500 h-4 w-4"
+                    />
+                    <span className="text-sm font-semibold text-emerald-900 flex items-center gap-1.5">
+                      <Store size={16} className="text-emerald-600" /> Put into Marketplace for Direct Buyer Purchase
+                    </span>
+                  </label>
+                  <p className="text-xs text-emerald-700 mt-1 ml-6">
+                    Allow verified buyers to purchase this lot immediately with secure Escrow payment protection.
+                  </p>
+                  {newProduce.isMarketplace && (
+                    <div className="mt-2.5 ml-6">
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Direct Buy Marketplace Price (₹) (Optional - defaults to Base Price)
+                      </label>
+                      <input
+                        type="number"
+                        value={newProduce.marketplacePrice || ''}
+                        onChange={(e) => setNewProduce({ ...newProduce, marketplacePrice: e.target.value })}
+                        placeholder={`e.g. ₹${newProduce.minPrice || '1000'}`}
+                        className="w-full bg-white border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:ring-2 focus:ring-green-500"
+                      />
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex space-x-3 pt-4">
                   <button
                     type="submit"
@@ -1559,6 +1849,161 @@ const FarmerDashboard = () => {
               >
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Marketplace Toggle / Price Modal */}
+      {marketplaceModalProduce && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-black bg-opacity-60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-gray-100 overflow-hidden animate-fadeIn">
+            {/* Modal Header */}
+            <div className="flex justify-between items-center px-6 py-4 border-b border-gray-100 bg-emerald-50">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <Store size={20} />
+                <h3 className="font-bold text-lg">Marketplace Listing Manager</h3>
+              </div>
+              <button
+                onClick={() => setMarketplaceModalProduce(null)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div>
+                <h4 className="font-bold text-gray-900 text-base">{marketplaceModalProduce.title}</h4>
+                <p className="text-xs text-gray-500">
+                  {marketplaceModalProduce.quantity} {marketplaceModalProduce.unit} • Base Price: ₹{marketplaceModalProduce.basePrice?.toLocaleString()}
+                </p>
+              </div>
+
+              {/* Live auction status monitoring note */}
+              <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-800 space-y-1">
+                <p className="font-semibold flex items-center gap-1">
+                  <ShieldCheck size={14} className="text-blue-600" /> Continuously Monitored Synchronization
+                </p>
+                <p>
+                  Current Lot Status: <span className="font-bold uppercase">{marketplaceModalProduce.status}</span>.
+                  If sold in auction or bought directly, the system automatically marks it SOLD and prevents double-allocation.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">
+                  Direct Purchase Marketplace Price (₹)
+                </label>
+                <p className="text-xs text-gray-500 mb-2">
+                  The fixed price buyers pay to purchase this produce lot directly without bidding.
+                </p>
+                <div className="relative">
+                  <span className="absolute inset-y-0 left-0 pl-3 flex items-center text-gray-400 font-bold">₹</span>
+                  <input
+                    type="number"
+                    value={marketplacePriceInput}
+                    onChange={(e) => setMarketplacePriceInput(e.target.value)}
+                    placeholder={marketplaceModalProduce.basePrice?.toString()}
+                    className="w-full pl-8 pr-4 py-2 border border-gray-300 rounded-lg text-base font-semibold focus:ring-2 focus:ring-green-500"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-gray-100 space-y-2">
+                {marketplaceModalProduce.isMarketplace ? (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={isTogglingMarketplace}
+                      onClick={() => handleToggleMarketplace(marketplaceModalProduce, marketplacePriceInput, true)}
+                      className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-2.5 px-4 rounded-xl text-sm transition-colors shadow-sm disabled:opacity-50"
+                    >
+                      {isTogglingMarketplace ? 'Updating...' : 'Update Price'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isTogglingMarketplace}
+                      onClick={() => handleToggleMarketplace(marketplaceModalProduce, null, false)}
+                      className="flex-1 bg-red-50 hover:bg-red-100 text-red-700 font-semibold py-2.5 px-4 rounded-xl text-sm transition-colors border border-red-200 disabled:opacity-50"
+                    >
+                      Remove from Marketplace
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isTogglingMarketplace}
+                    onClick={() => handleToggleMarketplace(marketplaceModalProduce, marketplacePriceInput, true)}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 px-4 rounded-xl text-sm transition-colors shadow-md flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Store size={18} />
+                    <span>{isTogglingMarketplace ? 'Listing...' : 'Put to Marketplace (Active Direct Buy)'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setMarketplaceModalProduce(null)}
+                  className="w-full text-center text-xs text-gray-500 hover:text-gray-700 py-1"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shipping Tracking Modal */}
+      {shippingModalOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden border border-gray-100">
+            <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
+              <h3 className="text-lg font-bold text-gray-900">Ship Produce Lot</h3>
+              <button
+                onClick={() => setShippingModalOrder(null)}
+                className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-900">
+                <p className="font-bold">Lot: {shippingModalOrder.produce?.title}</p>
+                <p className="mt-0.5">Buyer: {shippingModalOrder.buyer?.name} • ₹{Number(shippingModalOrder.amount).toLocaleString('en-IN')}</p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider mb-1.5">
+                  Tracking Number / Vehicle / Dispatch Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={trackingInput}
+                  onChange={(e) => setTrackingInput(e.target.value)}
+                  placeholder="e.g. KA-04-AB-1234 or Mandi Dispatch Slip #55"
+                  className="w-full px-3.5 py-2.5 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-green-500 text-sm font-medium"
+                />
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleMarkShipped(shippingModalOrder.id)}
+                  disabled={submittingShipment}
+                  className="flex-1 bg-green-600 text-white py-2.5 rounded-xl font-bold hover:bg-green-700 transition disabled:opacity-50"
+                >
+                  {submittingShipment ? 'Updating...' : 'Confirm Shipment'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShippingModalOrder(null)}
+                  className="px-4 py-2.5 bg-gray-100 text-gray-700 rounded-xl hover:bg-gray-200 transition font-medium"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -2,6 +2,21 @@ const express = require('express');
 const router = express.Router();
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
 const prisma = require('../config/database');
+const escrowService = require('../services/escrowService');
+const { EscrowError } = escrowService;
+
+const emitWalletUpdatesForResult = async (req, userIds = []) => {
+  try {
+    const socketService = req.app.get('socketService');
+    if (!socketService || !socketService.emitWalletUpdate) return;
+    const uniqueIds = [...new Set(userIds.filter(Boolean))];
+    for (const uid of uniqueIds) {
+      await socketService.emitWalletUpdate(uid);
+    }
+  } catch (err) {
+    console.error('Wallet socket emit error:', err);
+  }
+};
 
 const parseImages = (item) => {
   if (!item) return item;
@@ -232,6 +247,28 @@ router.patch('/sessions/:id/dismiss', authenticateToken, authorizeRoles('ADMIN')
         apmc: { select: { id: true, name: true, location: true } }
       }
     });
+
+    // Finalize any LIVE produce or refund pending escrows in this session
+    const affectedUserIds = [];
+    if (existingSession.status === 'LIVE') {
+      const liveProduces = await prisma.produce.findMany({
+        where: { sessionId: id, status: 'LIVE' },
+        select: { id: true }
+      });
+      for (const lp of liveProduces) {
+        const resFin = await escrowService.finalizeProduceAuction({
+          produceId: lp.id,
+          targetFromStatuses: ['LIVE']
+        });
+        if (!resFin.alreadyFinalized) {
+          if (resFin.highestBid) affectedUserIds.push(resFin.highestBid.bidderId, resFin.produce?.farmerId);
+          resFin.refundedUsers.forEach((r) => affectedUserIds.push(r.userId));
+        }
+      }
+    }
+    const refunded = await escrowService.refundPendingEscrowsForSessions([id], 'Session cancelled refund');
+    refunded.forEach((r) => affectedUserIds.push(r.userId));
+    await emitWalletUpdatesForResult(req, affectedUserIds);
 
     // TODO: Notify participants about cancellation/end
     console.log(`📅 Session ${actionText}: ${id} by admin ${req.user.id}`);
@@ -742,13 +779,23 @@ router.get('/sessions/:id/queue', authenticateToken, async (req, res) => {
 
     // If activeProduce exists, check if its 5-minute turn expired
     if (activeProduce && activeProduce.auctionEndTime && now > new Date(activeProduce.auctionEndTime) && session.status === 'LIVE') {
-      console.log(`⏰ Farmer lot ${activeProduce.id} turn timer expired. Auto-advancing to next...`);
-      // Complete expired produce
-      await prisma.produce.update({
-        where: { id: activeProduce.id },
-        data: { status: 'COMPLETED' }
+      console.log(`⏰ Farmer lot ${activeProduce.id} turn timer expired. Finalizing & auto-advancing...`);
+      const finalized = await escrowService.finalizeProduceAuction({
+        produceId: activeProduce.id,
+        targetFromStatuses: ['LIVE']
       });
-      activeProduce.status = 'COMPLETED';
+
+      if (!finalized.alreadyFinalized) {
+        const affected = [];
+        if (finalized.highestBid) affected.push(finalized.highestBid.bidderId, finalized.produce?.farmerId);
+        finalized.refundedUsers.forEach((r) => affected.push(r.userId));
+        await emitWalletUpdatesForResult(req, affected);
+      }
+
+      const expiredIdx = produces.findIndex(p => p.id === activeProduce.id);
+      if (expiredIdx !== -1 && finalized.produce) {
+        produces[expiredIdx] = { ...produces[expiredIdx], ...finalized.produce };
+      }
 
       // Find next upcoming produce
       const nextUpcoming = produces.find(p => p.id !== activeProduce.id && p.status === 'UPCOMING');
@@ -826,13 +873,7 @@ router.post('/sessions/:id/accept-turn', authenticateToken, async (req, res) => 
     const activeProduce = await prisma.produce.findFirst({
       where: { sessionId: id, status: 'LIVE' },
       include: {
-        farmer: { select: { id: true, name: true } },
-        bids: {
-          where: { status: 'ACTIVE' },
-          orderBy: { amount: 'desc' },
-          take: 1,
-          include: { bidder: { select: { id: true, name: true } } }
-        }
+        farmer: { select: { id: true, name: true } }
       }
     });
 
@@ -845,62 +886,23 @@ router.post('/sessions/:id/accept-turn', authenticateToken, async (req, res) => 
       return res.status(403).json({ success: false, message: 'Only the lot farmer can accept the highest bid' });
     }
 
-    const highestBid = activeProduce.bids[0];
+    const finalized = await escrowService.finalizeProduceAuction({
+      produceId: activeProduce.id,
+      forceUnsold: false,
+      targetFromStatuses: ['LIVE']
+    });
 
-    // Mark current produce as SOLD (if bid accepted) or COMPLETED (no bids)
-    if (highestBid) {
-      await prisma.bid.update({
-        where: { id: highestBid.id },
-        data: { status: 'WON' }
-      });
-      await prisma.bid.updateMany({
-        where: {
-          produceId: activeProduce.id,
-          id: { not: highestBid.id },
-          status: 'ACTIVE'
-        },
-        data: { status: 'LOST' }
-      });
-      await prisma.produce.update({
-        where: { id: activeProduce.id },
-        data: {
-          status: 'SOLD',
-          winningBidId: highestBid.id
-        }
-      });
-
-      // Create confirmed order for the winning buyer
-      try {
-        const existingOrder = await prisma.order.findUnique({
-          where: { bidId: highestBid.id }
-        });
-        if (!existingOrder) {
-          const buyerUser = await prisma.user.findUnique({
-            where: { id: highestBid.bidderId },
-            select: { address: true }
-          });
-          await prisma.order.create({
-            data: {
-              buyerId: highestBid.bidderId,
-              farmerId: activeProduce.farmerId,
-              produceId: activeProduce.id,
-              bidId: highestBid.id,
-              quantity: activeProduce.quantity,
-              amount: highestBid.amount,
-              status: 'CONFIRMED',
-              deliveryAddress: buyerUser?.address || 'APMC Mandi Lot Pickup'
-            }
-          });
-        }
-      } catch (orderErr) {
-        console.error('Order creation error on accept-turn:', orderErr);
-      }
-    } else {
-      await prisma.produce.update({
-        where: { id: activeProduce.id },
-        data: { status: 'COMPLETED' }
-      });
+    if (finalized.alreadyFinalized) {
+      return res.status(409).json({ success: false, message: 'This lot has already been finalized' });
     }
+
+    const highestBid = finalized.highestBid;
+
+    // Emit live wallet updates (buyer escrow ACCEPTED, farmer expected escrow, any losing refunds)
+    const affectedUsers = [];
+    if (highestBid) affectedUsers.push(highestBid.bidderId, activeProduce.farmerId);
+    finalized.refundedUsers.forEach((r) => affectedUsers.push(r.userId));
+    await emitWalletUpdatesForResult(req, affectedUsers);
 
     // Find next upcoming produce in session
     const nextProduce = await prisma.produce.findFirst({
@@ -987,11 +989,127 @@ router.post('/sessions/:id/accept-turn', authenticateToken, async (req, res) => 
 
   } catch (error) {
     console.error('Accept turn error:', error);
-    res.status(500).json({ success: false, message: 'Failed to accept turn: ' + error.message });
+    res.status(error.statusCode || 500).json({ success: false, message: 'Failed to accept turn: ' + error.message });
   }
 });
 
-// Farmer timeout / pass turn -> moves to next farmer in queue without selling
+// Farmer explicitly passes turn WITHOUT selling -> refunds any pending escrow bids & advances queue
+router.post('/sessions/:id/pass-turn', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const now = new Date();
+
+    const activeProduce = await prisma.produce.findFirst({
+      where: { sessionId: id, status: 'LIVE' },
+      include: { farmer: { select: { id: true, name: true } } }
+    });
+
+    if (!activeProduce) {
+      return res.status(400).json({ success: false, message: 'No active farmer lot currently live' });
+    }
+
+    if (activeProduce.farmerId !== req.user.id && req.user.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Only the lot farmer can pass their turn' });
+    }
+
+    const finalized = await escrowService.finalizeProduceAuction({
+      produceId: activeProduce.id,
+      forceUnsold: true,
+      targetFromStatuses: ['LIVE']
+    });
+
+    if (finalized.alreadyFinalized) {
+      return res.status(409).json({ success: false, message: 'This lot has already been finalized' });
+    }
+
+    await emitWalletUpdatesForResult(
+      req,
+      finalized.refundedUsers.map((r) => r.userId)
+    );
+
+    const nextProduce = await prisma.produce.findFirst({
+      where: { sessionId: id, status: 'UPCOMING' },
+      orderBy: { createdAt: 'asc' },
+      include: { farmer: { select: { id: true, name: true } } }
+    });
+
+    let nextActive = null;
+    let announcementMessage = '';
+
+    if (nextProduce) {
+      nextActive = await prisma.produce.update({
+        where: { id: nextProduce.id },
+        data: {
+          status: 'LIVE',
+          auctionStartTime: now,
+          auctionEndTime: new Date(now.getTime() + 5 * 60 * 1000)
+        },
+        include: {
+          farmer: { select: { id: true, name: true } },
+          bids: true
+        }
+      });
+      announcementMessage = `Farmer ${activeProduce.farmer.name} passed without selling (all escrowed bids refunded). Now Farmer ${nextProduce.farmer.name}'s turn for ${nextProduce.title} (5 mins remaining).`;
+    } else {
+      await prisma.auctionSession.update({
+        where: { id },
+        data: { status: 'COMPLETED' }
+      });
+      announcementMessage = `Farmer ${activeProduce.farmer.name} passed without selling (all escrowed bids refunded). All farmer lots in this session have concluded.`;
+    }
+
+    try {
+      await prisma.chatMessage.create({
+        data: {
+          sessionId: id,
+          userId: req.user.id,
+          message: announcementMessage,
+          type: 'ANNOUNCEMENT'
+        }
+      });
+    } catch (msgErr) {
+      console.error('Chat message log error:', msgErr);
+    }
+
+    try {
+      const socketService = req.app.get('socketService');
+      if (socketService && socketService.io) {
+        socketService.io.to(`session_${id}`).emit('turn_changed', {
+          completedProduceId: activeProduce.id,
+          farmerName: activeProduce.farmer.name,
+          nextFarmerName: nextProduce?.farmer?.name || null,
+          message: announcementMessage,
+          sessionCompleted: !nextProduce
+        });
+        socketService.io.to(`session_${id}`).emit('new_message', {
+          type: 'ANNOUNCEMENT',
+          message: announcementMessage,
+          createdAt: new Date()
+        });
+        if (!nextProduce) {
+          socketService.io.to(`session_${id}`).emit('session_completed', { sessionId: id });
+        }
+      }
+    } catch (socketErr) {
+      console.error('Socket broadcast error:', socketErr);
+    }
+
+    res.json({
+      success: true,
+      message: announcementMessage,
+      data: {
+        completedProduceId: activeProduce.id,
+        nextActiveProduce: nextActive ? parseImages(nextActive) : null,
+        sessionCompleted: !nextProduce
+      }
+    });
+  } catch (error) {
+    console.error('Pass turn error:', error);
+    res.status(error.statusCode || 500).json({ success: false, message: 'Failed to pass turn: ' + error.message });
+  }
+});
+
+// Farmer timeout -> awards to highest bidder if bids exist (accepts escrow) or refunds/completes, then moves to next farmer
 router.post('/sessions/:id/timeout-turn', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
@@ -1000,73 +1118,30 @@ router.post('/sessions/:id/timeout-turn', authenticateToken, async (req, res) =>
     const activeProduce = await prisma.produce.findFirst({
       where: { sessionId: id, status: 'LIVE' },
       include: {
-        farmer: { select: { id: true, name: true } },
-        bids: {
-          where: { status: 'ACTIVE' },
-          orderBy: { amount: 'desc' },
-          take: 1,
-          include: { bidder: { select: { id: true, name: true } } }
-        }
+        farmer: { select: { id: true, name: true } }
       }
     });
 
     if (!activeProduce) {
-      return res.status(400).json({ success: false, message: 'No active farmer lot currently live' });
+      return res.json({ success: true, alreadyHandled: true, message: 'Turn already advanced' });
     }
 
-    const highestBid = activeProduce.bids && activeProduce.bids.length > 0 ? activeProduce.bids[0] : null;
+    const finalized = await escrowService.finalizeProduceAuction({
+      produceId: activeProduce.id,
+      forceUnsold: Boolean(req.body?.passWithoutSelling),
+      targetFromStatuses: ['LIVE']
+    });
 
-    if (highestBid) {
-      // Award to highest bidder on timeout
-      await prisma.bid.update({
-        where: { id: highestBid.id },
-        data: { status: 'WON' }
-      });
-      await prisma.bid.updateMany({
-        where: {
-          produceId: activeProduce.id,
-          id: { not: highestBid.id },
-          status: 'ACTIVE'
-        },
-        data: { status: 'LOST' }
-      });
-      await prisma.produce.update({
-        where: { id: activeProduce.id },
-        data: { status: 'SOLD', winningBidId: highestBid.id }
-      });
-
-      try {
-        const existingOrder = await prisma.order.findUnique({
-          where: { bidId: highestBid.id }
-        });
-        if (!existingOrder) {
-          const buyerUser = await prisma.user.findUnique({
-            where: { id: highestBid.bidderId },
-            select: { address: true }
-          });
-          await prisma.order.create({
-            data: {
-              buyerId: highestBid.bidderId,
-              farmerId: activeProduce.farmerId,
-              produceId: activeProduce.id,
-              bidId: highestBid.id,
-              quantity: activeProduce.quantity,
-              amount: highestBid.amount,
-              status: 'CONFIRMED',
-              deliveryAddress: buyerUser?.address || 'APMC Mandi Lot Pickup'
-            }
-          });
-        }
-      } catch (orderErr) {
-        console.error('Order creation error on timeout-turn:', orderErr);
-      }
-    } else {
-      // Mark current produce completed without selling
-      await prisma.produce.update({
-        where: { id: activeProduce.id },
-        data: { status: 'COMPLETED' }
-      });
+    if (finalized.alreadyFinalized) {
+      return res.json({ success: true, alreadyHandled: true, message: 'Turn already advanced' });
     }
+
+    const highestBid = finalized.highestBid;
+
+    const affectedUsers = [];
+    if (highestBid) affectedUsers.push(highestBid.bidderId, activeProduce.farmerId);
+    finalized.refundedUsers.forEach((r) => affectedUsers.push(r.userId));
+    await emitWalletUpdatesForResult(req, affectedUsers);
 
     // Find next upcoming produce
     const nextProduce = await prisma.produce.findFirst({
@@ -1159,7 +1234,7 @@ router.post('/sessions/:id/timeout-turn', authenticateToken, async (req, res) =>
 
   } catch (error) {
     console.error('Timeout turn error:', error);
-    res.status(500).json({ success: false, message: 'Failed to timeout turn: ' + error.message });
+    res.status(error.statusCode || 500).json({ success: false, message: 'Failed to timeout turn: ' + error.message });
   }
 });
 
@@ -1175,16 +1250,40 @@ router.post('/sessions/:id/exit', authenticateToken, async (req, res) => {
 router.post('/sessions/:id/end', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
+    const liveProduces = await prisma.produce.findMany({
+      where: { sessionId: id, status: 'LIVE' },
+      select: { id: true }
+    });
+
+    const affectedUsers = [];
+    for (const lp of liveProduces) {
+      const finalized = await escrowService.finalizeProduceAuction({
+        produceId: lp.id,
+        targetFromStatuses: ['LIVE']
+      });
+      if (!finalized.alreadyFinalized) {
+        if (finalized.highestBid) affectedUsers.push(finalized.highestBid.bidderId, finalized.produce?.farmerId);
+        finalized.refundedUsers.forEach((r) => affectedUsers.push(r.userId));
+      }
+    }
+
     await prisma.auctionSession.update({
       where: { id },
       data: { status: 'COMPLETED', endTime: new Date() }
     });
-    await prisma.produce.updateMany({
-      where: { sessionId: id, status: 'LIVE' },
-      data: { status: 'COMPLETED' }
-    });
+
+    const extraRefunds = await escrowService.refundPendingEscrowsForSessions([id], 'Session ended refund');
+    extraRefunds.forEach((r) => affectedUsers.push(r.userId));
+    await emitWalletUpdatesForResult(req, affectedUsers);
+
+    const socketService = req.app.get('socketService');
+    if (socketService && socketService.io) {
+      socketService.io.to(`session_${id}`).emit('session_completed', { sessionId: id });
+    }
+
     res.json({ success: true, message: 'Session ended successfully' });
   } catch (error) {
+    console.error('End session error:', error);
     res.status(500).json({ success: false, message: 'Failed to end session' });
   }
 });
@@ -1195,44 +1294,25 @@ router.post('/escrow/:bidId/accept', authenticateToken, async (req, res) => {
     const { bidId } = req.params;
     const { accept } = req.body; // true/false
 
-    const bid = await prisma.bid.findUnique({
-      where: { id: bidId },
-      include: {
-        produce: { include: { farmer: true } },
-        bidder: true
-      }
+    const result = await escrowService.acceptOrRejectEscrow({
+      bidId,
+      farmerId: req.user.id,
+      accept: Boolean(accept)
     });
 
-    if (!bid) return res.status(404).json({ success: false, message: 'Bid not found' });
-    if (bid.produce.farmerId !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Only the farmer can accept/reject' });
-    }
+    const affectedUsers = [result.bid?.bidderId, req.user.id];
+    (result.refundedUsers || []).forEach((r) => affectedUsers.push(r.userId));
+    await emitWalletUpdatesForResult(req, affectedUsers);
 
-    const escrow = await prisma.escrowTransaction.findUnique({
-      where: { bidId }
+    res.json({
+      success: true,
+      message: `Bid ${accept ? 'accepted' : 'rejected'}`,
+      data: result
     });
-
-    if (!escrow) return res.status(404).json({ success: false, message: 'Escrow not found' });
-
-    const updateData = accept
-      ? { status: 'ACCEPTED', acceptedAt: new Date() }
-      : { status: 'REJECTED', rejectedAt: new Date() };
-
-    await prisma.escrowTransaction.update({
-      where: { bidId },
-      data: updateData
-    });
-
-    // Update produce status if accepted
-    if (accept) {
-      await prisma.produce.update({
-        where: { id: bid.produceId },
-        data: { status: 'COMPLETED' }
-      });
-    }
-
-    res.json({ success: true, message: `Bid ${accept ? 'accepted' : 'rejected'}` });
   } catch (error) {
+    if (error instanceof EscrowError) {
+      return res.status(error.statusCode).json({ success: false, message: error.message, ...error.details });
+    }
     console.error('Escrow accept/reject error:', error);
     res.status(500).json({ success: false, message: 'Failed to process escrow' });
   }
@@ -1384,91 +1464,53 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// Place bid (handled via Socket.IO, but keep REST endpoint for backup)
+// Place bid (handled via Socket.IO, but keep REST endpoint for backup — now with full escrow lock & refund)
 router.post('/:id/bid', authenticateToken, async (req, res) => {
   try {
     const { id: produceId } = req.params;
     const { amount, quantity } = req.body;
 
-    // Validation
-    if (!amount || amount <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Valid bid amount is required'
-      });
-    }
-
-    // Get auction details
-    const produce = await prisma.produce.findUnique({
-      where: { id: produceId },
-      include: {
-        bids: {
-          where: { status: 'ACTIVE' },
-          orderBy: { amount: 'desc' },
-          take: 1
-        }
-      }
+    const result = await escrowService.placeBidWithEscrow({
+      bidderId: req.user.id,
+      produceId,
+      amount,
+      quantity
     });
 
-    if (!produce) {
-      return res.status(404).json({
-        success: false,
-        message: 'Auction not found'
-      });
-    }
+    const affectedUsers = [req.user.id, ...result.refundedUsers.map((r) => r.userId)];
+    await emitWalletUpdatesForResult(req, affectedUsers);
 
-    if (produce.status !== 'LIVE') {
-      return res.status(400).json({
-        success: false,
-        message: 'Auction is not currently live'
-      });
-    }
-
-    if (produce.farmerId === req.user.id) {
-      return res.status(400).json({
-        success: false,
-        message: 'Cannot bid on your own produce'
-      });
-    }
-
-    const currentHighestBid = produce.bids[0]?.amount || produce.basePrice;
-    if (amount <= currentHighestBid) {
-      return res.status(400).json({
-        success: false,
-        message: `Bid must be higher than current bid of ₹${currentHighestBid}`
-      });
-    }
-
-    // Create bid
-    const newBid = await prisma.bid.create({
-      data: {
-        amount,
-        quantity: quantity || produce.quantity,
-        bidderId: req.user.id,
-        produceId,
-        status: 'ACTIVE'
-      },
-      include: {
-        bidder: { select: { id: true, name: true } }
+    // Broadcast new bid via socket if available
+    try {
+      const socketService = req.app.get('socketService');
+      if (socketService && socketService.io) {
+        socketService.io.to(`auction_${produceId}`).emit('new_bid', {
+          bid: result.bid,
+          currentBid: result.bid.amount,
+          bidderId: req.user.id,
+          bidderName: result.bid.bidder?.name,
+          timestamp: new Date()
+        });
       }
-    });
-
-    // Update produce
-    await prisma.produce.update({
-      where: { id: produceId },
-      data: {
-        currentBid: amount,
-        winningBidId: newBid.id
-      }
-    });
+    } catch (socketErr) {
+      console.error('Socket broadcast error:', socketErr);
+    }
 
     res.json({
       success: true,
-      message: 'Bid placed successfully',
-      data: newBid
+      message: 'Bid placed and funds locked in escrow successfully',
+      data: result.bid,
+      walletBalance: result.bidderWalletBalance
     });
 
   } catch (error) {
+    if (error instanceof EscrowError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        ...error.details
+      });
+    }
     console.error('Place bid error:', error);
     res.status(500).json({
       success: false,
@@ -1644,6 +1686,45 @@ router.delete('/:id', authenticateToken, authorizeRoles('FARMER'), async (req, r
       return res.status(400).json({ success: false, message: 'Cannot delete produce that has been sold in an auction' });
     }
 
+    // Refund any pending escrow before deleting associated bids
+    const produceBids = await prisma.bid.findMany({
+      where: { produceId: id },
+      select: { id: true }
+    });
+    const bidIds = produceBids.map((b) => b.id);
+    if (bidIds.length > 0) {
+      const pendingEscrows = await prisma.escrowTransaction.findMany({
+        where: { bidId: { in: bidIds }, status: 'PENDING' }
+      });
+      for (const esc of pendingEscrows) {
+        await prisma.$transaction(async (tx) => {
+          const updated = await tx.escrowTransaction.updateMany({
+            where: { id: esc.id, status: 'PENDING' },
+            data: { status: 'REFUNDED', rejectedAt: new Date() }
+          });
+          if (updated.count > 0) {
+            await tx.wallet.upsert({
+              where: { userId: esc.buyerId },
+              update: { balance: { increment: esc.amount } },
+              create: { userId: esc.buyerId, balance: esc.amount }
+            });
+            await tx.transaction.create({
+              data: {
+                userId: esc.buyerId,
+                amount: esc.amount,
+                type: 'REFUND',
+                status: 'COMPLETED',
+                description: `Produce deleted refund (${produce.title})`
+              }
+            });
+          }
+        });
+      }
+      await prisma.bidHistory.deleteMany({ where: { bidId: { in: bidIds } } });
+      await prisma.escrowTransaction.deleteMany({ where: { bidId: { in: bidIds } } });
+      await prisma.transaction.updateMany({ where: { bidId: { in: bidIds } }, data: { bidId: null } });
+    }
+
     // Delete associated bids first (to avoid foreign key constraints)
     await prisma.bid.deleteMany({ where: { produceId: id } });
 
@@ -1763,6 +1844,9 @@ router.post('/', authenticateToken, authorizeRoles('FARMER'), async (req, res) =
         auctionEndTime: sessionId ? new Date(endTime) : endTime,
         sessionId,
         images: typeof images === 'string' ? images : JSON.stringify(images),
+        isMarketplace: req.body.isMarketplace === true || req.body.isMarketplace === 'true',
+        marketplacePrice: req.body.marketplacePrice ? parseFloat(req.body.marketplacePrice) : (req.body.isMarketplace ? parseFloat(basePrice) : null),
+        marketplaceListedAt: (req.body.isMarketplace === true || req.body.isMarketplace === 'true') ? new Date() : null,
         status: startTime <= new Date() ? 'LIVE' : 'UPCOMING'
       },
       include: {
@@ -2030,43 +2114,19 @@ router.post('/sessions/:id/bid', authenticateToken, authorizeRoles('BUYER'), asy
       });
     }
 
-    const currentHighestBid = activeProduce.bids[0]?.amount || activeProduce.basePrice;
-
-    if (amount <= currentHighestBid) {
-      return res.status(400).json({
-        success: false,
-        message: `Bid must be higher than current highest bid of ₹${currentHighestBid}`
-      });
-    }
-
-    // Create the bid linked to the active produce
-    const bid = await prisma.bid.create({
-      data: {
-        produceId: activeProduce.id,
-        bidderId: req.user.id,
-        amount: parseFloat(amount),
-        quantity: parseInt(quantity),
-        status: 'ACTIVE'
-      },
-      include: {
-        bidder: {
-          select: {
-            id: true,
-            name: true,
-            role: true
-          }
-        }
-      }
+    const result = await escrowService.placeBidWithEscrow({
+      bidderId: req.user.id,
+      produceId: activeProduce.id,
+      amount: parseFloat(amount),
+      quantity: quantity ? parseFloat(quantity) : activeProduce.quantity,
+      sessionId: id
     });
 
-    // Update the produce with the new highest bid
-    await prisma.produce.update({
-      where: { id: activeProduce.id },
-      data: {
-        currentBid: parseFloat(amount),
-        winningBidId: bid.id
-      }
-    });
+    const bid = result.bid;
+
+    // Push live wallet updates to bidder and any refunded outbid users
+    const affectedUsers = [req.user.id, ...result.refundedUsers.map((r) => r.userId)];
+    await emitWalletUpdatesForResult(req, affectedUsers);
 
     // Broadcast new bid to all session participants
     try {
@@ -2074,7 +2134,8 @@ router.post('/sessions/:id/bid', authenticateToken, authorizeRoles('BUYER'), asy
       if (socketService && socketService.io) {
         socketService.io.to(`session_${id}`).emit('new_bid', {
           bid,
-          currentBid: parseFloat(amount),
+          currentBid: bid.amount,
+          bidderId: req.user.id,
           bidderName: bid.bidder?.name,
           produceId: activeProduce.id,
           timestamp: new Date()
@@ -2086,10 +2147,19 @@ router.post('/sessions/:id/bid', authenticateToken, authorizeRoles('BUYER'), asy
 
     res.json({
       success: true,
-      data: bid
+      data: bid,
+      walletBalance: result.bidderWalletBalance,
+      message: 'Bid placed and funds locked in escrow!'
     });
 
   } catch (error) {
+    if (error instanceof EscrowError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        ...error.details
+      });
+    }
     console.error('Place bid error:', error);
     res.status(500).json({
       success: false,
@@ -2297,6 +2367,10 @@ router.delete('/admin/sessions/clear-non-live', authenticateToken, authorizeRole
 
     console.log(`Clearing ${sessionIds.length} sessions:`, sessionIds);
 
+    // Refund any pending escrows for these sessions before unlinking
+    const refundedUsers = await escrowService.refundPendingEscrowsForSessions(sessionIds, 'Admin cleared session refund');
+    await emitWalletUpdatesForResult(req, refundedUsers.map((r) => r.userId));
+
     // 2. Perform manual cascade delete/unlink in a transaction
     await prisma.$transaction([
       // Delete dependent BookingRequests
@@ -2316,9 +2390,10 @@ router.delete('/admin/sessions/clear-non-live', authenticateToken, authorizeRole
         where: { sessionId: { in: sessionIds } },
         data: { sessionId: null }
       }),
-      // Delete dependent EscrowTransactions
-      prisma.escrowTransaction.deleteMany({
-        where: { sessionId: { in: sessionIds } }
+      // Unlink EscrowTransactions (preserve audit history while allowing session deletion)
+      prisma.escrowTransaction.updateMany({
+        where: { sessionId: { in: sessionIds } },
+        data: { sessionId: null }
       }),
       // Finally, delete the Sessions
       prisma.auctionSession.deleteMany({

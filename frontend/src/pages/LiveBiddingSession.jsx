@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import api from '../api';
 import { connectSocket, getSocket, disconnectSocket } from '../lib/socket';
@@ -35,7 +35,9 @@ import {
   MessageSquare,
   ShoppingCart,
   FastForward,
-  Check
+  Check,
+  Wallet as WalletIcon,
+  Lock
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 
@@ -115,6 +117,9 @@ const LiveBidding = () => {
   const [bidding, setBidding] = useState(false);
   const [bidHistory, setBidHistory] = useState([]);
   const [currentBid, setCurrentBid] = useState(0);
+
+  // Wallet & Escrow state
+  const [walletSummary, setWalletSummary] = useState({ balance: 0, escrowBalance: 0 });
 
   // Participants & chat
   const [participants, setParticipants] = useState([]);
@@ -209,6 +214,21 @@ const LiveBidding = () => {
     }
   }, [sessionId]);
 
+  // ─── Fetch wallet & escrow summary ─────────────────────────
+  const fetchWalletSummary = useCallback(async () => {
+    try {
+      const response = await api.get('/wallet');
+      if (response.success && response.data) {
+        setWalletSummary({
+          balance: response.data.balance || 0,
+          escrowBalance: response.data.escrowBalance || 0
+        });
+      }
+    } catch (error) {
+      console.error('Failed to fetch wallet summary:', error);
+    }
+  }, []);
+
   // ─── Timer countdown ──────────────────────────────────────
   useEffect(() => {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -241,6 +261,7 @@ const LiveBidding = () => {
     fetchQueue();
     fetchParticipants();
     fetchChatHistory();
+    fetchWalletSummary();
 
     pollRef.current = setInterval(() => {
       fetchQueue();
@@ -250,7 +271,7 @@ const LiveBidding = () => {
     return () => {
       if (pollRef.current) clearInterval(pollRef.current);
     };
-  }, [sessionId, fetchQueue, fetchParticipants, fetchChatHistory]);
+  }, [sessionId, fetchQueue, fetchParticipants, fetchChatHistory, fetchWalletSummary]);
 
   // ─── Socket setup ──────────────────────────────────────────
   useEffect(() => {
@@ -272,25 +293,44 @@ const LiveBidding = () => {
 
     sock.on('turn_changed', () => {
       fetchQueue();
+      fetchWalletSummary();
       timeoutCalledRef.current = false;
     });
 
     sock.on('turn_accepted', () => {
       fetchQueue();
+      fetchWalletSummary();
       timeoutCalledRef.current = false;
     });
 
     sock.on('turn_timeout', () => {
       fetchQueue();
+      fetchWalletSummary();
       timeoutCalledRef.current = false;
     });
 
     sock.on('session_completed', () => {
       fetchQueue();
+      fetchWalletSummary();
     });
 
     sock.on('new_bid', (data) => {
       fetchQueue(); // Refresh to get latest bid data
+      fetchWalletSummary();
+    });
+
+    sock.on('wallet_updated', (data) => {
+      if (data && typeof data.balance === 'number') {
+        setWalletSummary({
+          balance: data.balance,
+          escrowBalance: data.escrowBalance || 0
+        });
+        if (data.reason === 'OUTBID_REFUND' && data.amount) {
+          toast(`You were outbid! ₹${Number(data.amount).toLocaleString()} refunded to your wallet.`, { icon: '💰' });
+        }
+      } else {
+        fetchWalletSummary();
+      }
     });
 
     setSocket(sock);
@@ -302,7 +342,7 @@ const LiveBidding = () => {
       sock.disconnect();
       api.post(`/auctions/sessions/${sessionId}/exit`).catch(console.error);
     };
-  }, [sessionId]);
+  }, [sessionId, fetchQueue, fetchWalletSummary]);
 
   // ─── Auto-scroll chat ─────────────────────────────────────
   useEffect(() => {
@@ -319,16 +359,18 @@ const LiveBidding = () => {
 
     try {
       setBidding(true);
-      await api.post(`/auctions/sessions/${sessionId}/bid`, {
+      const res = await api.post(`/auctions/sessions/${sessionId}/bid`, {
         amount: amt,
-        quantity: 1
+        quantity: activeProduce?.quantity || 1
       });
-      toast.success('Bid placed successfully!');
+      toast.success(res.message || 'Bid placed & funds locked in escrow!');
       setBidAmount('');
       fetchQueue();
+      fetchWalletSummary();
     } catch (error) {
       console.error('Failed to submit bid:', error);
       toast.error(error.response?.data?.message || 'Failed to submit bid');
+      fetchWalletSummary();
     } finally {
       setBidding(false);
     }
@@ -343,6 +385,7 @@ const LiveBidding = () => {
       toast.success(msg);
       setAnnouncements(prev => [...prev, { type: 'accept', message: msg, time: new Date() }]);
       fetchQueue();
+      fetchWalletSummary();
     } catch (error) {
       console.error('Failed to accept turn:', error);
       toast.error(error.response?.data?.message || 'Failed to accept bid');
@@ -350,14 +393,15 @@ const LiveBidding = () => {
   };
 
   const handlePassTurn = async () => {
-    if (!window.confirm('Pass your turn without selling? Your produce will not be sold.')) return;
+    if (!window.confirm('Pass your turn without selling? Any active bids will be refunded from escrow.')) return;
 
     try {
-      const response = await api.post(`/auctions/sessions/${sessionId}/timeout-turn`);
-      const msg = response.message || 'Turn passed.';
+      const response = await api.post(`/auctions/sessions/${sessionId}/pass-turn`);
+      const msg = response.message || 'Turn passed without selling.';
       toast.success(msg);
       setAnnouncements(prev => [...prev, { type: 'pass', message: msg, time: new Date() }]);
       fetchQueue();
+      fetchWalletSummary();
     } catch (error) {
       console.error('Failed to pass turn:', error);
       toast.error(error.response?.data?.message || 'Failed to pass turn');
@@ -367,10 +411,16 @@ const LiveBidding = () => {
   const handleTimeout = async () => {
     try {
       const response = await api.post(`/auctions/sessions/${sessionId}/timeout-turn`);
+      if (response.alreadyHandled) {
+        fetchQueue();
+        fetchWalletSummary();
+        return;
+      }
       const msg = response.message || 'Turn timed out.';
       setAnnouncements(prev => [...prev, { type: 'timeout', message: msg, time: new Date() }]);
       toast(msg);
       fetchQueue();
+      fetchWalletSummary();
     } catch (error) {
       console.error('Timeout turn error:', error);
     }
@@ -453,6 +503,20 @@ const LiveBidding = () => {
               <p className="text-xs text-gray-500">{session.apmc?.location}</p>
             </div>
             <div className="flex items-center gap-4 flex-shrink-0">
+              <Link
+                to="/wallet"
+                className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition text-xs font-semibold"
+                title="View Wallet & Escrow"
+              >
+                <WalletIcon className="h-3.5 w-3.5 text-emerald-600" />
+                <span>Avail: ₹{walletSummary.balance.toLocaleString('en-IN')}</span>
+                {walletSummary.escrowBalance > 0 && (
+                  <span className="flex items-center gap-1 pl-2 border-l border-emerald-200 text-amber-700">
+                    <Lock className="h-3 w-3" />
+                    ₹{walletSummary.escrowBalance.toLocaleString('en-IN')}
+                  </span>
+                )}
+              </Link>
               <div className="text-center">
                 <Users className="h-4 w-4 text-blue-600 mx-auto" />
                 <div className="text-xs font-medium text-gray-700">{participants.length}</div>
@@ -932,6 +996,42 @@ const LiveBidding = () => {
                     </button>
                   ))}
                 </div>
+
+                {/* Live Escrow Wallet Status Bar */}
+                {(() => {
+                  const highestIsMe = bidHistory[0]?.bidderId === user?.id || bidHistory[0]?.bidder?.id === user?.id;
+                  const effectiveAvailable = walletSummary.balance + (highestIsMe ? (bidHistory[0]?.amount || 0) : 0);
+                  const intendedBid = parseFloat(bidAmount) || (currentBid + 1);
+                  const insufficient = effectiveAvailable < intendedBid;
+
+                  return (
+                    <div className={`mt-4 p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                      insufficient
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                    }`}>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Lock className="h-3.5 w-3.5 flex-shrink-0" />
+                        <span>
+                          Available: <strong>₹{walletSummary.balance.toLocaleString('en-IN')}</strong>
+                          {highestIsMe && (
+                            <span className="ml-1.5 text-emerald-700">(+₹{(bidHistory[0]?.amount || 0).toLocaleString('en-IN')} already locked on this lot)</span>
+                          )}
+                        </span>
+                      </div>
+                      {insufficient ? (
+                        <Link
+                          to="/wallet"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-600 text-white rounded-lg font-bold hover:bg-amber-700 transition whitespace-nowrap"
+                        >
+                          Add Funds (Short ₹{Math.ceil(intendedBid - effectiveAvailable).toLocaleString('en-IN')})
+                        </Link>
+                      ) : (
+                        <span className="text-emerald-700 font-medium">Escrow protected</span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 

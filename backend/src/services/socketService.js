@@ -1,6 +1,8 @@
 const jwt = require('jsonwebtoken');
 const prisma = require('../config/database');
 const notificationService = require('../services/notificationService');
+const escrowService = require('../services/escrowService');
+const { EscrowError } = require('../services/escrowService');
 
 class SocketService {
   constructor(io) {
@@ -273,133 +275,67 @@ class SocketService {
       try {
         const { produceId, amount, quantity } = data;
 
-        // Validate bid
-        const produce = await prisma.produce.findUnique({
-          where: { id: produceId },
-          include: {
-            bids: {
-              where: { status: 'ACTIVE' },
-              orderBy: { amount: 'desc' },
-              take: 1
-            }
-          }
+        const result = await escrowService.placeBidWithEscrow({
+          bidderId: socket.userId,
+          produceId,
+          amount,
+          quantity,
+          enforceMinIncrement: true
         });
 
-        if (!produce) {
-          socket.emit('bid_error', { message: 'Auction not found' });
-          return;
-        }
-
-        if (produce.status !== 'LIVE') {
-          socket.emit('bid_error', { message: 'Auction is not currently live' });
-          return;
-        }
-
-        if (new Date() > produce.auctionEndTime) {
-          socket.emit('bid_error', { message: 'Auction has ended' });
-          return;
-        }
-
-        // Check if user is the farmer (farmers can't bid on their own produce)
-        if (produce.farmerId === socket.userId) {
-          socket.emit('bid_error', { message: 'Farmers cannot bid on their own produce' });
-          return;
-        }
-
-        // Validate bid amount
-        const currentHighestBid = produce.bids[0]?.amount || produce.basePrice;
-        const minimumBid = currentHighestBid + (produce.basePrice * 0.01); // 1% increment
-
-        if (amount <= currentHighestBid) {
-          socket.emit('bid_error', {
-            message: `Bid must be higher than current bid of ₹${currentHighestBid}`
-          });
-          return;
-        }
-
-        if (amount < minimumBid) {
-          socket.emit('bid_error', {
-            message: `Minimum bid increment is ₹${Math.ceil(minimumBid - currentHighestBid)}`
-          });
-          return;
-        }
-
-        // Check user's wallet balance
-        const wallet = await prisma.wallet.findUnique({
-          where: { userId: socket.userId }
-        });
-
-        if (!wallet || wallet.balance < amount) {
-          socket.emit('bid_error', {
-            message: 'Insufficient wallet balance. Please add funds to continue bidding.'
-          });
-          return;
-        }
-
-        // Create new bid
-        const newBid = await prisma.bid.create({
-          data: {
-            amount,
-            quantity: quantity || produce.quantity,
-            bidderId: socket.userId,
-            produceId,
-            status: 'ACTIVE'
-          },
-          include: {
-            bidder: { select: { id: true, name: true } }
-          }
-        });
-
-        // Update produce current bid
-        await prisma.produce.update({
-          where: { id: produceId },
-          data: {
-            currentBid: amount,
-            winningBidId: newBid.id
-          }
-        });
-
-        // Create bid history entry
-        await prisma.bidHistory.create({
-          data: {
-            bidId: newBid.id,
-            amount,
-            timestamp: new Date()
-          }
-        });
-
-        // Create escrow transaction
-        await prisma.escrowTransaction.create({
-          data: {
-            bidId: newBid.id,
-            amount,
-            farmerId: produce.farmerId,
-            buyerId: socket.userId,
-            sessionId: produce.sessionId
-          }
-        });
+        const { bid: newBid, produce, refundedUsers, bidderWalletBalance } = result;
 
         // Broadcast new bid to all auction participants
         this.io.to(`auction_${produceId}`).emit('new_bid', {
           bid: newBid,
-          currentBid: amount,
+          currentBid: newBid.amount,
           bidderId: socket.userId,
           bidderName: socket.user.name,
           timestamp: new Date()
         });
 
+        if (produce.sessionId) {
+          this.io.to(`session_${produce.sessionId}`).emit('new_bid', {
+            bid: newBid,
+            currentBid: newBid.amount,
+            bidderId: socket.userId,
+            bidderName: socket.user.name,
+            produceId,
+            timestamp: new Date()
+          });
+        }
+
         // Send bid confirmation to bidder
         socket.emit('bid_placed', {
           bid: newBid,
-          message: 'Bid placed successfully!'
+          walletBalance: bidderWalletBalance,
+          message: 'Bid placed and funds locked in escrow!'
         });
+
+        // Push live wallet updates to bidder and any refunded outbid users
+        await this.emitWalletUpdate(socket.userId, { reason: 'BID_LOCKED' });
+        for (const refunded of refundedUsers) {
+          if (refunded.userId !== socket.userId) {
+            await this.emitWalletUpdate(refunded.userId, {
+              reason: 'OUTBID_REFUND',
+              amount: refunded.amount
+            });
+          }
+        }
 
         // Send notification to outbid users
         await notificationService.sendBidUpdateNotification(newBid.id, newBid);
 
-        console.log(`💰 New bid of ₹${amount} placed by ${socket.user.name} on ${produce.title}`);
+        console.log(`💰 New bid of ₹${newBid.amount} placed by ${socket.user.name} on ${produce.title}`);
 
       } catch (error) {
+        if (error instanceof EscrowError) {
+          socket.emit('bid_error', {
+            message: error.message,
+            ...error.details
+          });
+          return;
+        }
         console.error('Place bid error:', error);
         socket.emit('bid_error', { message: 'Failed to place bid. Please try again.' });
       }
@@ -488,6 +424,13 @@ class SocketService {
           message: `Auction started for ${produce.title} by ${produce.farmer.name}`
         });
 
+        // Continuously update live marketplace viewers
+        this.io.emit('marketplace_updated', {
+          produceId,
+          status: 'LIVE',
+          inLiveAuction: true
+        });
+
         console.log(`📺 Auction started for ${produce.title}`);
       }
     } catch (error) {
@@ -517,6 +460,14 @@ class SocketService {
           message: produce.winningBid
             ? `Auction ended! Winner: ${produce.winningBid.bidder.name} with ₹${produce.winningBid.amount}`
             : 'Auction ended with no bids'
+        });
+
+        // Continuously update live marketplace viewers
+        this.io.emit('marketplace_updated', {
+          produceId,
+          status: produce.status,
+          isSold: produce.status === 'SOLD',
+          inLiveAuction: false
         });
 
         // Send notification to winner
@@ -574,6 +525,26 @@ class SocketService {
     }
   }
 
+  // Emit live wallet & escrow summary to a specific user
+  async emitWalletUpdate(userId, meta = {}) {
+    try {
+      if (!userId) return;
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { role: true }
+      });
+      if (!user) return;
+      const summary = await escrowService.getWalletSummary(userId, user.role);
+      this.io.to(`user_${userId}`).emit('wallet_updated', {
+        ...summary,
+        ...meta,
+        timestamp: new Date()
+      });
+    } catch (error) {
+      console.error('Emit wallet update error:', error);
+    }
+  }
+
   // Send notification to specific user
   async sendNotificationToUser(userId, notification) {
     const userSocketId = this.connectedUsers.get(userId);
@@ -614,35 +585,20 @@ class SocketService {
   // Force end auction (Manual or Auto)
   async endAuction(produceId) {
     try {
-      const produce = await prisma.produce.findUnique({
-        where: { id: produceId },
-        include: { winningBid: true }
+      const result = await escrowService.finalizeProduceAuction({
+        produceId,
+        targetFromStatuses: ['LIVE']
       });
 
-      if (produce && produce.status === 'LIVE') {
-        console.log(`🛑 Ending auction ${produce.title}...`);
+      if (!result.alreadyFinalized) {
+        console.log(`🛑 Ended auction ${result.produce?.title} (${result.sold ? 'SOLD' : 'COMPLETED'})`);
 
-        const finalStatus = produce.winningBidId ? 'SOLD' : 'COMPLETED';
-        await prisma.produce.update({
-          where: { id: produceId },
-          data: { status: finalStatus }
-        });
-
-        // Finalize bids
-        if (produce.winningBidId) {
-          await prisma.bid.update({
-            where: { id: produce.winningBidId },
-            data: { status: 'WON' }
-          });
-          await prisma.bid.updateMany({
-            where: {
-              produceId: produce.id,
-              id: { not: produce.winningBidId },
-              status: 'ACTIVE'
-            },
-            data: { status: 'LOST' }
-          });
-          console.log(`🏆 Winning bid stored for ${produce.title}`);
+        if (result.highestBid) {
+          await this.emitWalletUpdate(result.highestBid.bidderId, { reason: 'AUCTION_WON' });
+          await this.emitWalletUpdate(result.produce.farmerId, { reason: 'AUCTION_SOLD' });
+        }
+        for (const refunded of result.refundedUsers) {
+          await this.emitWalletUpdate(refunded.userId, { reason: 'AUCTION_REFUND', amount: refunded.amount });
         }
 
         await this.broadcastAuctionEnd(produceId);

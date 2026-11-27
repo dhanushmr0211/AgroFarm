@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
 const prisma = require('../config/database');
+const escrowService = require('../services/escrowService');
+const { EscrowError } = escrowService;
 
 // Get user profile
 router.get('/profile', authenticateToken, async (req, res) => {
@@ -333,10 +335,26 @@ router.get('/orders', authenticateToken, async (req, res) => {
     const orders = await prisma.order.findMany({
       where,
       include: {
-        buyer: { select: { id: true, name: true } },
-        farmer: { select: { id: true, name: true } },
-        produce: { select: { title: true, images: true } },
-        bid: { select: { amount: true } }
+        buyer: { select: { id: true, name: true, phone: true } },
+        farmer: { select: { id: true, name: true, phone: true } },
+        produce: { select: { id: true, title: true, images: true, unit: true, category: true, grade: true, pickupLocation: true } },
+        bid: {
+          select: {
+            id: true,
+            amount: true,
+            paymentStatus: true,
+            escrowTransaction: {
+              select: {
+                id: true,
+                status: true,
+                amount: true,
+                acceptedAt: true,
+                releasedAt: true,
+                rejectedAt: true
+              }
+            }
+          }
+        }
       },
       orderBy: { createdAt: 'desc' },
       skip,
@@ -365,60 +383,57 @@ router.get('/orders', authenticateToken, async (req, res) => {
   }
 });
 
-// Update order status (farmers can update shipping/delivery status)
+// Update order status (farmers ship, buyers/admins confirm delivery to release escrow, or cancel to refund)
 router.put('/orders/:id/status', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params;
     const { status, trackingNumber } = req.body;
 
-    const order = await prisma.order.findUnique({
-      where: { id },
-      include: { buyer: true, farmer: true, produce: true }
+    const result = await escrowService.updateOrderStatusWithEscrow({
+      orderId: id,
+      actorId: req.user.id,
+      actorRole: req.user.role,
+      status,
+      trackingNumber
     });
 
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: 'Order not found'
-      });
-    }
-
-    // Check authorization
-    if (req.user.role === 'FARMER' && order.farmerId !== req.user.id) {
-      return res.status(403).json({
-        success: false,
-        message: 'Unauthorized to update this order'
-      });
-    }
-
-    if (req.user.role === 'BUYER' && order.buyerId !== req.user.id) {
-      return res.status(403).json({
-        success: false,
-        message: 'Unauthorized to update this order'
-      });
-    }
-
-    const updatedOrder = await prisma.order.update({
-      where: { id },
-      data: {
-        status,
-        ...(trackingNumber && { trackingNumber }),
-        ...(status === 'DELIVERED' && { deliveredAt: new Date() })
-      },
-      include: {
-        buyer: { select: { id: true, name: true } },
-        farmer: { select: { id: true, name: true } },
-        produce: { select: { title: true } }
+    // Emit live wallet updates to farmer & buyer if escrow was released or refunded
+    try {
+      const socketService = req.app.get('socketService');
+      if (socketService && socketService.emitWalletUpdate) {
+        for (const uid of result.affectedUsers) {
+          await socketService.emitWalletUpdate(uid, {
+            reason: result.escrowAction === 'RELEASED' ? 'ESCROW_RELEASED' : 'ORDER_REFUNDED',
+            orderId: id
+          });
+        }
       }
-    });
+    } catch (socketErr) {
+      console.error('Wallet socket emit error on order update:', socketErr);
+    }
+
+    const message =
+      result.escrowAction === 'RELEASED'
+        ? 'Delivery confirmed and escrow funds released to farmer wallet!'
+        : result.escrowAction === 'REFUNDED'
+          ? 'Order cancelled and escrow funds refunded to buyer wallet!'
+          : 'Order status updated successfully';
 
     res.json({
       success: true,
-      message: 'Order status updated successfully',
-      data: updatedOrder
+      message,
+      escrowAction: result.escrowAction,
+      data: result.order
     });
 
   } catch (error) {
+    if (error instanceof EscrowError) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        ...error.details
+      });
+    }
     console.error('Update order status error:', error);
     res.status(500).json({
       success: false,

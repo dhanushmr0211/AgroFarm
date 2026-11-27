@@ -257,13 +257,24 @@ class PaymentService {
   // Get user wallet
   async getWallet(userId) {
     try {
-      const wallet = await prisma.wallet.findUnique({
-        where: { userId }
+      const [wallet, user] = await Promise.all([
+        prisma.wallet.findUnique({ where: { userId } }),
+        prisma.user.findUnique({ where: { id: userId }, select: { role: true } })
+      ]);
+
+      const escrowWhere =
+        user?.role === 'FARMER'
+          ? { farmerId: userId, status: { in: ['PENDING', 'ACCEPTED'] } }
+          : { buyerId: userId, status: { in: ['PENDING', 'ACCEPTED'] } };
+
+      const escrowAgg = await prisma.escrowTransaction.aggregate({
+        where: escrowWhere,
+        _sum: { amount: true }
       });
 
       return {
         balance: wallet?.balance || 0,
-        escrowBalance: wallet?.escrowBalance || 0
+        escrowBalance: escrowAgg._sum.amount || 0
       };
     } catch (error) {
       console.error('Get wallet error:', error);
@@ -299,10 +310,10 @@ class PaymentService {
       return {
         transactions: transactions.map(t => ({
           id: t.id,
-          // Simplify: if type is WALLET_TOPUP or REFUND it's a credit, else likely debit if BID_PAYMENT
-          type: (t.type === 'WALLET_TOPUP' || t.type === 'REFUND') ? 'credit' : 'debit',
+          type: (t.type === 'WALLET_TOPUP' || t.type === 'REFUND' || t.type === 'SALES_REVENUE') ? 'credit' : 'debit',
+          rawType: t.type,
           amount: t.amount,
-          description: this.getTransactionDescription(t),
+          description: t.description || this.getTransactionDescription(t),
           date: t.createdAt.toISOString().split('T')[0],
           time: t.createdAt.toLocaleTimeString(),
           status: t.status.toLowerCase()
@@ -370,9 +381,13 @@ class PaymentService {
       case 'WALLET_TOPUP':
         return 'Wallet top-up via Razorpay';
       case 'BID_PAYMENT':
-        return `Payment for bid #${transaction.bidId}`;
+        return `Escrow locked for bid #${transaction.bidId}`;
       case 'REFUND':
-        return 'Payment refund';
+        return 'Escrow refund to wallet';
+      case 'SALES_REVENUE':
+        return 'Escrow released for sold produce';
+      case 'WITHDRAWAL':
+        return 'Wallet withdrawal';
       case 'COMMISSION':
         return 'Platform commission';
       default:

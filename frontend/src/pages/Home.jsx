@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
-import { Tractor, ShoppingCart, Clock, DollarSign, Users, TrendingUp, ArrowRight, MapPin, Calendar, Sprout } from 'lucide-react'
+import { Tractor, ShoppingCart, Clock, DollarSign, Users, TrendingUp, ArrowRight, MapPin, Calendar, Sprout, Store } from 'lucide-react'
 import api from '../api'
 import toast from 'react-hot-toast'
 
@@ -82,8 +82,15 @@ const Home = () => {
             {!isAuthenticated ? (
               <div className="flex flex-col sm:flex-row gap-4">
                 <Link
-                  to="/register"
+                  to="/marketplace"
                   className="group bg-primary-600 hover:bg-primary-700 text-white px-8 py-4 rounded-xl text-lg font-semibold transition-all shadow-xl shadow-primary-900/30 flex items-center justify-center"
+                >
+                  <Store className="mr-2" size={24} />
+                  Explore Marketplace
+                </Link>
+                <Link
+                  to="/register"
+                  className="group bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/30 text-white px-8 py-4 rounded-xl text-lg font-semibold transition-all flex items-center justify-center"
                 >
                   <Tractor className="mr-2 group-hover:rotate-12 transition-transform" size={24} />
                   Join as Farmer
@@ -106,6 +113,12 @@ const Home = () => {
                   className="bg-primary-600 hover:bg-primary-700 text-white px-8 py-4 rounded-xl text-lg font-semibold transition-all shadow-xl shadow-primary-900/30 flex items-center"
                 >
                   Go to Dashboard <ArrowRight className="ml-2" size={20} />
+                </Link>
+                <Link
+                  to="/marketplace"
+                  className="bg-white/20 hover:bg-white/30 backdrop-blur-md text-white px-6 py-4 rounded-xl text-lg font-semibold transition-all flex items-center"
+                >
+                  <Store className="mr-2" size={20} /> Browse Marketplace
                 </Link>
               </div>
             )}

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import api from '../../api';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'react-hot-toast';
-import { Gavel, Trophy, Wallet, BarChart3, Calendar, Radio, RefreshCw } from 'lucide-react';
+import { Gavel, Trophy, Wallet, BarChart3, Calendar, Radio, RefreshCw, Store } from 'lucide-react';
 
 const Dashboard = () => {
   const navigate = useNavigate();
@@ -18,7 +18,35 @@ const Dashboard = () => {
     successRate: '0%'
   });
 
-  const [activeBids, setActiveBids] = useState([]);
+  const [actionLoadingId, setActionLoadingId] = useState(null);
+
+  const handleConfirmDelivery = async (orderId) => {
+    if (!window.confirm('Confirm that you have received this produce lot? This will release the escrow funds to the farmer.')) return;
+    try {
+      setActionLoadingId(orderId);
+      const res = await api.put(`/users/orders/${orderId}/status`, { status: 'DELIVERED' });
+      toast.success(res.message || 'Delivery confirmed & escrow released!');
+      fetchDashboardData();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to confirm delivery');
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  const handleCancelOrder = async (orderId) => {
+    if (!window.confirm('Cancel this order? If not yet shipped, the escrowed funds will be refunded to your wallet.')) return;
+    try {
+      setActionLoadingId(orderId);
+      const res = await api.put(`/users/orders/${orderId}/status`, { status: 'CANCELLED' });
+      toast.success(res.message || 'Order cancelled & escrow refunded!');
+      fetchDashboardData();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to cancel order');
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
   const [wonAuctions, setWonAuctions] = useState([]);
   const [liveAuctions, setLiveAuctions] = useState([]);
   const [recentActivity, setRecentActivity] = useState([]);
@@ -216,6 +244,13 @@ const Dashboard = () => {
                         <span>Add Funds to Wallet</span>
                       </button>
                       <button
+                        onClick={() => navigate('/marketplace')}
+                        className="w-full bg-emerald-600 text-white px-4 py-3 rounded-lg hover:bg-emerald-700 transition-colors flex items-center justify-center space-x-2"
+                      >
+                        <Store className="h-5 w-5" />
+                        <span>Browse Farmers' Marketplace</span>
+                      </button>
+                      <button
                         onClick={() => setActiveTab('live-auctions')}
                         className="w-full bg-orange-600 text-white px-4 py-3 rounded-lg hover:bg-orange-700 transition-colors flex items-center justify-center space-x-2"
                       >
@@ -339,8 +374,40 @@ const Dashboard = () => {
                               </span>
                             </td>
                             <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
-                              <button className="text-blue-600 hover:text-blue-900 mr-3">Track</button>
-                              <button className="text-green-600 hover:text-green-900">Invoice</button>
+                              {order.status === 'SHIPPED' && (
+                                <button
+                                  onClick={() => handleConfirmDelivery(order.id)}
+                                  disabled={actionLoadingId === order.id}
+                                  className="px-3 py-1 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition text-xs font-bold mr-2"
+                                >
+                                  {actionLoadingId === order.id ? 'Releasing...' : 'Confirm Delivery'}
+                                </button>
+                              )}
+                              {order.status === 'CONFIRMED' && (
+                                <>
+                                  <button
+                                    onClick={() => handleConfirmDelivery(order.id)}
+                                    disabled={actionLoadingId === order.id}
+                                    className="px-2.5 py-1 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition text-xs font-semibold mr-2"
+                                    title="Received directly at APMC yard"
+                                  >
+                                    Confirm Pickup
+                                  </button>
+                                  <button
+                                    onClick={() => handleCancelOrder(order.id)}
+                                    disabled={actionLoadingId === order.id}
+                                    className="px-2 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-lg hover:bg-rose-100 transition text-xs font-medium mr-2"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                onClick={() => navigate('/wallet')}
+                                className="text-emerald-700 hover:text-emerald-900 text-xs font-bold"
+                              >
+                                Escrow Details
+                              </button>
                             </td>
                           </tr>
                         ))}

@@ -75,11 +75,11 @@ const ProduceDetails = () => {
         await fetchProduceDetails();
         setBidAmount('');
         setShowBidModal(false);
-        alert('Bid placed successfully!');
+        alert(response.message || 'Bid placed and funds locked in escrow!');
       }
     } catch (error) {
       console.error('Failed to place bid:', error);
-      alert('Failed to place bid. Please try again.');
+      alert(error.response?.data?.message || 'Failed to place bid. Please try again.');
     }
   };
 

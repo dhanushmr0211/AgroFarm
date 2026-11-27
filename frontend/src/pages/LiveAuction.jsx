@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useParams, Link } from 'react-router-dom';
 import api from '../api';
 import { connectSocket, getSocket, disconnectSocket } from '../lib/socket';
-import { User, Star, Lightbulb } from 'lucide-react';
+import { User, Star, Lightbulb, Wallet, Lock } from 'lucide-react';
+import { toast } from 'react-hot-toast';
 
 const LiveAuction = () => {
   const { id } = useParams();
@@ -10,10 +11,24 @@ const LiveAuction = () => {
   const [bidAmount, setBidAmount] = useState('');
   const [timeLeft, setTimeLeft] = useState('');
   const [isConnected, setIsConnected] = useState(true);
+  const [walletSummary, setWalletSummary] = useState({ balance: 0, escrowBalance: 0 });
+
+  const fetchWallet = useCallback(async () => {
+    try {
+      const res = await api.get('/wallet');
+      if (res?.success && res.data) {
+        setWalletSummary({
+          balance: res.data.balance || 0,
+          escrowBalance: res.data.escrowBalance || 0
+        });
+      }
+    } catch (_) {}
+  }, []);
 
   // Fetch real auction data + connect socket
   useEffect(() => {
     fetchAuctionData();
+    fetchWallet();
 
     const token = localStorage.getItem('token');
     const socket = connectSocket(() => token);
@@ -32,6 +47,25 @@ const LiveAuction = () => {
     function onNewBid(payload) {
       // payload: { bid, currentBid, bidderId, bidderName, timestamp }
       setAuction(prev => prev ? { ...prev, currentBid: payload.currentBid, biddingHistory: [{ amount: payload.currentBid, bidder: payload.bidderName, time: new Date(payload.timestamp).toLocaleTimeString() }, ...(prev.biddingHistory || [])].slice(0, 20) } : prev);
+      fetchWallet();
+    }
+    function onBidPlaced(payload) {
+      toast.success(payload?.message || 'Bid placed and funds locked in escrow!');
+      fetchWallet();
+    }
+    function onBidError(payload) {
+      toast.error(payload?.message || 'Failed to place bid');
+      fetchWallet();
+    }
+    function onWalletUpdated(data) {
+      if (data && typeof data.balance === 'number') {
+        setWalletSummary({ balance: data.balance, escrowBalance: data.escrowBalance || 0 });
+        if (data.reason === 'OUTBID_REFUND' && data.amount) {
+          toast(`You were outbid! ₹${Number(data.amount).toLocaleString()} refunded to your wallet.`, { icon: '💰' });
+        }
+      } else {
+        fetchWallet();
+      }
     }
     function onUserJoined(data) {
       setAuction(prev => prev ? { ...prev, participants: data.participantCount } : prev);
@@ -40,13 +74,17 @@ const LiveAuction = () => {
       setAuction(prev => prev ? { ...prev, participants: data.participantCount } : prev);
     }
     function onAuctionEnded(data) {
-      // Optionally update UI upon end
+      fetchAuctionData();
+      fetchWallet();
     }
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.on('auction_joined', onAuctionJoined);
     socket.on('new_bid', onNewBid);
+    socket.on('bid_placed', onBidPlaced);
+    socket.on('bid_error', onBidError);
+    socket.on('wallet_updated', onWalletUpdated);
     socket.on('user_joined_auction', onUserJoined);
     socket.on('user_left_auction', onUserLeft);
     socket.on('auction_ended', onAuctionEnded);
@@ -63,12 +101,15 @@ const LiveAuction = () => {
         socket.off('disconnect', onDisconnect);
         socket.off('auction_joined', onAuctionJoined);
         socket.off('new_bid', onNewBid);
+        socket.off('bid_placed', onBidPlaced);
+        socket.off('bid_error', onBidError);
+        socket.off('wallet_updated', onWalletUpdated);
         socket.off('user_joined_auction', onUserJoined);
         socket.off('user_left_auction', onUserLeft);
         socket.off('auction_ended', onAuctionEnded);
       }
     };
-  }, [id]);
+  }, [id, fetchWallet]);
 
   const fetchAuctionData = async () => {
     try {
@@ -143,12 +184,13 @@ const LiveAuction = () => {
       const response = await api.post(`/auctions/${id}/bid`, { amount: bid });
       if (response.success) {
         await fetchAuctionData();
+        await fetchWallet();
         setBidAmount('');
-        alert('Bid placed successfully!');
+        toast.success(response.message || 'Bid placed & funds locked in escrow!');
       }
     } catch (error) {
       console.error('Failed to place bid:', error);
-      alert('Failed to place bid. Please try again.');
+      toast.error(error.response?.data?.message || 'Failed to place bid. Please try again.');
     }
   };
 
@@ -328,12 +370,22 @@ const LiveAuction = () => {
                 </button>
               </form>
 
-              <div className="mt-4 p-3 bg-blue-50 rounded-lg">
+              <div className="mt-4 p-3 bg-blue-50 rounded-lg space-y-2">
                 <div className="flex items-center space-x-2">
                   <Lightbulb className="h-4 w-4 text-blue-600 flex-shrink-0" />
                   <span className="text-sm text-blue-800">
                     Funds will be held in escrow until delivery confirmation
                   </span>
+                </div>
+                <div className="flex items-center justify-between text-xs pt-2 border-t border-blue-100 text-blue-900">
+                  <span className="flex items-center gap-1">
+                    <Wallet className="h-3.5 w-3.5" />
+                    Available: <strong>₹{walletSummary.balance.toLocaleString('en-IN')}</strong>
+                  </span>
+                  <Link to="/wallet" className="font-semibold text-blue-700 hover:underline flex items-center gap-1">
+                    <Lock className="h-3 w-3" />
+                    Escrow: ₹{walletSummary.escrowBalance.toLocaleString('en-IN')}
+                  </Link>
                 </div>
               </div>
             </div>

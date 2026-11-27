@@ -57,6 +57,14 @@ const Navbar = () => {
 
           {/* Desktop Navigation */}
           <div className="hidden md:flex items-center space-x-8">
+            <Link
+              to="/marketplace"
+              className={`text-sm font-medium transition-colors hover:text-primary-600 flex items-center gap-1.5 ${isActivePath('/marketplace') ? 'text-primary-600 font-bold' : 'text-earth-600'
+                }`}
+            >
+              Marketplace
+            </Link>
+
             {isAuthenticated ? (
               <>
                 <Link
@@ -181,6 +189,13 @@ const Navbar = () => {
         {isMobileMenuOpen && (
           <div className="md:hidden border-t border-earth-100 py-4 absolute top-full left-0 right-0 bg-white shadow-xl animate-fade-in-down">
             <div className="px-4 space-y-3">
+              <Link
+                to="/marketplace"
+                className="block px-3 py-2 text-base font-medium text-emerald-700 bg-emerald-50 rounded-lg transition-colors font-semibold"
+                onClick={() => setIsMobileMenuOpen(false)}
+              >
+                🌾 Explore Marketplace
+              </Link>
               {isAuthenticated ? (
                 <>
                   <div className="flex items-center space-x-3 px-3 py-3 bg-earth-50 rounded-xl mb-4">

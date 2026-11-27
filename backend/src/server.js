@@ -12,6 +12,7 @@ const config = require('./config/projectResources');
 const prisma = require('./config/database');
 const SocketService = require('./services/socketService');
 const notificationService = require('./services/notificationService');
+const escrowService = require('./services/escrowService');
 
 const app = express();
 const server = http.createServer(app);
@@ -86,6 +87,7 @@ const userRoutes = require('./routes/users');
 const walletRoutes = require('./routes/wallet');
 const uploadRoutes = require('./routes/upload');
 const reviewRoutes = require('./routes/reviews');
+const marketplaceRoutes = require('./routes/marketplace');
 
 // Use routes
 app.use('/api/auth', authRoutes);
@@ -96,6 +98,7 @@ app.use('/api/users', userRoutes);
 app.use('/api/wallet', walletRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/reviews', reviewRoutes);
+app.use('/api/marketplace', marketplaceRoutes);
 
 // APMC endpoints
 app.get('/api/auth/apmcs', async (req, res) => {
@@ -168,35 +171,23 @@ cron.schedule('* * * * *', async () => { // Every minute
     });
 
     for (const auction of auctionsToEnd) {
-      const finalStatus = auction.winningBidId ? 'SOLD' : 'COMPLETED';
-      await prisma.produce.update({
-        where: { id: auction.id },
-        data: { status: finalStatus }
+      const finalized = await escrowService.finalizeProduceAuction({
+        produceId: auction.id,
+        targetFromStatuses: ['LIVE']
       });
 
-      // Finalize bids: Mark winner as WON, others as LOST
-      if (auction.winningBidId) {
-        // 1. Mark winning bid as WON
-        await prisma.bid.update({
-          where: { id: auction.winningBidId },
-          data: { status: 'WON' }
-        });
-
-        // 2. Mark other ACTIVE bids as LOST
-        await prisma.bid.updateMany({
-          where: {
-            produceId: auction.id,
-            id: { not: auction.winningBidId },
-            status: 'ACTIVE'
-          },
-          data: { status: 'LOST' }
-        });
-
-        console.log(`🏆 Winning bid stored for ${auction.title}: ₹${auction.winningBid.amount} by ${auction.winningBid.bidderId}`);
+      if (!finalized.alreadyFinalized) {
+        if (finalized.highestBid) {
+          console.log(`🏆 Winning bid stored for ${auction.title}: ₹${finalized.highestBid.amount} by ${finalized.highestBid.bidderId}`);
+          await socketService.emitWalletUpdate(finalized.highestBid.bidderId, { reason: 'AUCTION_WON' });
+          await socketService.emitWalletUpdate(auction.farmerId, { reason: 'AUCTION_SOLD' });
+        }
+        for (const r of finalized.refundedUsers) {
+          await socketService.emitWalletUpdate(r.userId, { reason: 'AUCTION_REFUND', amount: r.amount });
+        }
+        await socketService.broadcastAuctionEnd(auction.id);
+        console.log(`🏁 Auction ended: ${auction.title}`);
       }
-
-      await socketService.broadcastAuctionEnd(auction.id);
-      console.log(`🏁 Auction ended: ${auction.title}`);
     }
   } catch (error) {
     console.error('Auction end cron error:', error);
@@ -249,6 +240,29 @@ cron.schedule('* * * * *', async () => {
       where: { status: 'LIVE', endTime: { lte: new Date() } }
     });
     for (const s of sessionsToEnd) {
+      const liveProduces = await prisma.produce.findMany({
+        where: { sessionId: s.id, status: 'LIVE' },
+        select: { id: true }
+      });
+      for (const lp of liveProduces) {
+        const finalized = await escrowService.finalizeProduceAuction({
+          produceId: lp.id,
+          targetFromStatuses: ['LIVE']
+        });
+        if (!finalized.alreadyFinalized) {
+          if (finalized.highestBid) {
+            await socketService.emitWalletUpdate(finalized.highestBid.bidderId, { reason: 'AUCTION_WON' });
+            await socketService.emitWalletUpdate(finalized.produce?.farmerId, { reason: 'AUCTION_SOLD' });
+          }
+          for (const r of finalized.refundedUsers) {
+            await socketService.emitWalletUpdate(r.userId, { reason: 'AUCTION_REFUND', amount: r.amount });
+          }
+        }
+      }
+      const extraRefunds = await escrowService.refundPendingEscrowsForSessions([s.id], 'Session ended refund');
+      for (const r of extraRefunds) {
+        await socketService.emitWalletUpdate(r.userId, { reason: 'SESSION_REFUND', amount: r.amount });
+      }
       await prisma.auctionSession.update({ where: { id: s.id }, data: { status: 'COMPLETED' } });
       await socketService.broadcastSessionEnd(s.id);
       console.log(`🏁 Session ended: ${s.id}`);

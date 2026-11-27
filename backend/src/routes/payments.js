@@ -76,19 +76,52 @@ router.post('/verify', authenticateToken, async (req, res) => {
       });
     }
 
-    // Create transaction record
-    const transaction = await paymentService.createTransaction({
-      userId: req.user.id,
-      razorpayOrderId: razorpay_order_id,
-      razorpayPaymentId: razorpay_payment_id,
-      amount: amount / 100, // Convert back from paise
-      type,
-      status: 'COMPLETED'
+    // Idempotency guard: prevent double-crediting the same Razorpay order
+    const existingTx = await prisma.transaction.findUnique({
+      where: { razorpayOrderId: razorpay_order_id }
     });
 
-    // Handle different payment types
-    if (type === 'WALLET_TOPUP') {
-      await paymentService.topupWallet(req.user.id, amount / 100);
+    if (existingTx && existingTx.status === 'COMPLETED') {
+      return res.json({
+        success: true,
+        message: 'Payment already verified',
+        data: existingTx
+      });
+    }
+
+    // Create transaction record & top up wallet atomically
+    const amountInRupees = Number(amount) / 100;
+    const transaction = await prisma.$transaction(async (tx) => {
+      const createdTx = await tx.transaction.create({
+        data: {
+          userId: req.user.id,
+          razorpayOrderId: razorpay_order_id,
+          razorpayPaymentId: razorpay_payment_id,
+          amount: amountInRupees,
+          type,
+          status: 'COMPLETED',
+          description: type === 'WALLET_TOPUP' ? 'Wallet top-up via Razorpay' : null
+        }
+      });
+
+      if (type === 'WALLET_TOPUP') {
+        await tx.wallet.upsert({
+          where: { userId: req.user.id },
+          update: { balance: { increment: amountInRupees } },
+          create: { userId: req.user.id, balance: amountInRupees }
+        });
+      }
+
+      return createdTx;
+    });
+
+    try {
+      const socketService = req.app.get('socketService');
+      if (socketService && socketService.emitWalletUpdate) {
+        await socketService.emitWalletUpdate(req.user.id, { reason: 'WALLET_TOPUP' });
+      }
+    } catch (socketErr) {
+      console.error('Wallet socket emit error on topup:', socketErr);
     }
 
     res.json({
@@ -198,11 +231,11 @@ router.post('/process-bid-payment', authenticateToken, async (req, res) => {
 
     // Verify payment if Razorpay details provided
     if (razorpay_order_id && razorpay_payment_id && razorpay_signature) {
-      const isValid = paymentService.verifyPaymentSignature({
+      const isValid = paymentService.verifyPaymentSignature(
         razorpay_order_id,
         razorpay_payment_id,
         razorpay_signature
-      });
+      );
 
       if (!isValid) {
         return res.status(400).json({

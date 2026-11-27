@@ -19,6 +19,7 @@ import SessionManagement from './pages/admin/SessionManagement'
 import UserStatistics from './pages/admin/UserStatistics'
 import LiveBiddingSession from './pages/LiveBiddingSession'
 import LiveBidding from './pages/LiveBidding'
+import Marketplace from './pages/Marketplace'
 import AIAssistant from './components/AIAssistant'
 import './App.css'
 
@@ -42,6 +43,7 @@ function App() {
             <main>
               <Routes>
                 <Route path="/" element={<Home />} />
+                <Route path="/marketplace" element={<Marketplace />} />
                 <Route path="/login" element={<Login />} />
                 <Route path="/register" element={<Register />} />
 
