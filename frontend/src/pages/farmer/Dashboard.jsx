@@ -80,6 +80,7 @@ const FarmerDashboard = () => {
   const [marketplaceModalProduce, setMarketplaceModalProduce] = useState(null)
   const [marketplacePriceInput, setMarketplacePriceInput] = useState('')
   const [isTogglingMarketplace, setIsTogglingMarketplace] = useState(false)
+  const [selectedProduceModal, setSelectedProduceModal] = useState(null)
 
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)

@@ -47,6 +47,7 @@ const Dashboard = () => {
       setActionLoadingId(null);
     }
   };
+  const [activeBids, setActiveBids] = useState([]);
   const [wonAuctions, setWonAuctions] = useState([]);
   const [liveAuctions, setLiveAuctions] = useState([]);
   const [recentActivity, setRecentActivity] = useState([]);
