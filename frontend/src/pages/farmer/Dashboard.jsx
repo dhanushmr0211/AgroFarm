@@ -82,6 +82,7 @@ const FarmerDashboard = () => {
   const [isTogglingMarketplace, setIsTogglingMarketplace] = useState(false)
 
   const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [apmcs, setApmcs] = useState([])
   const [myProduce, setMyProduce] = useState([])
   const [uploadedImages, setUploadedImages] = useState([])

@@ -172,7 +172,8 @@ export default function Marketplace() {
 
   // Continuous live monitoring via Socket.IO
   useEffect(() => {
-    const socketUrl = import.meta.env.VITE_API_URL?.replace('/api', '') || 'http://localhost:5001'
+    const rawUrl = import.meta.env.VITE_API_URL
+    const socketUrl = rawUrl ? rawUrl.replace(/\/api\/?$/, '').replace(/\/$/, '') : 'http://localhost:5001'
     const socket = io(socketUrl, { transports: ['websocket', 'polling'] })
 
     socket.on('marketplace_updated', (data) => {

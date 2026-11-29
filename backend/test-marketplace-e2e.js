@@ -1,6 +1,9 @@
 require('dotenv').config();
+const express = require('express');
+const http = require('http');
 const prisma = require('./src/config/database');
 const escrowService = require('./src/services/escrowService');
+const marketplaceRoutes = require('./src/routes/marketplace');
 
 let passedTests = 0;
 let failedTests = 0;
@@ -85,6 +88,28 @@ async function run() {
 
     assert(produce.isMarketplace === true, 'Produce has isMarketplace = true');
     assert(produce.marketplacePrice === 5500, 'Produce has correct marketplacePrice');
+
+    // 2b. Verify HTTP Marketplace GET endpoints against Prisma DB
+    console.log('\n📦 Step 2b: Verifying HTTP GET /api/marketplace and GET /api/marketplace/:id...');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/marketplace', marketplaceRoutes);
+    const srv = http.createServer(app);
+    await new Promise((resolve) => srv.listen(0, resolve));
+    try {
+      const port = srv.address().port;
+      const listRes = await fetch(`http://127.0.0.1:${port}/api/marketplace?limit=50`);
+      const listJson = await listRes.json();
+      assert(listRes.status === 200 && listJson.success === true, 'GET /api/marketplace?limit=50 returns HTTP 200');
+      assert(Array.isArray(listJson.data) && listJson.data.some((p) => p.id === produce.id), 'Marketplace GET list includes test produce');
+
+      const detailRes = await fetch(`http://127.0.0.1:${port}/api/marketplace/${produce.id}`);
+      const detailJson = await detailRes.json();
+      assert(detailRes.status === 200 && detailJson.success === true, 'GET /api/marketplace/:id returns HTTP 200');
+      assert(detailJson.data?.farmer?.id === farmer.id, 'Marketplace GET detail includes valid farmer fields');
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
 
     // 3. Buyer places an active bid in live auction first (to test auto-refund on direct marketplace purchase)
     console.log('\n📦 Step 3: Competitor places live auction bid (locked into escrow)...');

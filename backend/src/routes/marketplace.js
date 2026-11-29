@@ -70,9 +70,9 @@ router.get('/', async (req, res) => {
             select: {
               id: true,
               name: true,
-              location: true,
+              address: true,
               phone: true,
-              rating: true
+              profileImage: true
             }
           },
           apmc: {
@@ -153,10 +153,9 @@ router.get('/:id', async (req, res) => {
           select: {
             id: true,
             name: true,
-            location: true,
+            address: true,
             phone: true,
-            rating: true,
-            avatar: true
+            profileImage: true
           }
         },
         apmc: {
