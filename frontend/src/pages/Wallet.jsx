@@ -144,6 +144,7 @@ const Wallet = () => {
       };
 
       const razorpayKey = import.meta.env.VITE_RAZORPAY_KEY_ID || 'rzp_test_mock';
+      const isTestMode = razorpayKey.startsWith('rzp_test_');
 
       const options = {
         key: razorpayKey,
@@ -158,6 +159,32 @@ const Wallet = () => {
           email: user?.email || '',
           contact: user?.phone || ''
         },
+        ...(isTestMode && {
+          config: {
+            display: {
+              blocks: {
+                upi_collect: {
+                  name: 'Enter Test UPI ID (e.g. success@razorpay)',
+                  instruments: [
+                    { method: 'upi', flows: ['collect'] }
+                  ]
+                },
+                other_methods: {
+                  name: 'Cards, Netbanking & Wallets',
+                  instruments: [
+                    { method: 'card' },
+                    { method: 'netbanking' },
+                    { method: 'wallet' }
+                  ]
+                }
+              },
+              sequence: ['block.upi_collect', 'block.other_methods'],
+              preferences: {
+                show_default_blocks: false
+              }
+            }
+          }
+        }),
         theme: {
           color: '#16a34a'
         },
@@ -169,6 +196,15 @@ const Wallet = () => {
       };
 
       const razorpay = new window.Razorpay(options);
+      razorpay.on('payment.failed', function (response) {
+        console.error('Razorpay payment failed:', response?.error);
+        const reason = response?.error?.description || 'Payment failed';
+        toast.error(
+          isTestMode
+            ? `${reason}. In Razorpay Test Mode, use UPI ID "success@razorpay" or Netbanking/Card.`
+            : reason
+        );
+      });
       razorpay.open();
 
     } catch (error) {
@@ -634,6 +670,17 @@ const Wallet = () => {
                   Funds deposited to your wallet are held securely and only committed to escrow when you place winning bids.
                 </p>
               </div>
+
+              {(import.meta.env.VITE_RAZORPAY_KEY_ID || 'rzp_test_').startsWith('rzp_test_') && (
+                <div className="bg-amber-50 border border-amber-200 p-3 rounded-xl text-xs text-amber-900 space-y-1">
+                  <div className="font-bold">Razorpay Test Mode Tip:</div>
+                  <p>
+                    PhonePe / GPay app links do not work in Test Mode. Select <strong>Enter Test UPI ID</strong> and enter{' '}
+                    <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono font-bold">success@razorpay</code>{' '}
+                    (or use <strong>Netbanking / Card</strong> and click Success).
+                  </p>
+                </div>
+              )}
 
               <div className="flex space-x-3 pt-2">
                 <button

@@ -108,8 +108,8 @@ const APMCBiddingSchedule = () => {
   const fetchSessions = async () => {
     try {
       const params = {
-        // Only filter by category if explicitly chosen
-        ...(selectedProduct && { category: selectedProduct }),
+        // Pass selected product/category so backend returns won-auction prices across all APMCs for it
+        ...(selectedProduct && { product: selectedProduct, category: selectedProduct }),
         // Hide old ended sessions, but keep recent/live ones (fetch from 24h ago)
         from: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
       };
@@ -121,6 +121,7 @@ const APMCBiddingSchedule = () => {
         .filter(s => ['SCHEDULED', 'LIVE'].includes(s.status))
         .map(s => ({
           id: s.id,
+          apmcId: s.apmcId || s.apmc?.id || null,
           name: s.apmc?.name || 'Unknown APMC',
           location: s.apmc?.location || 'Unknown Location',
           product: s.category || 'Mixed',
@@ -129,11 +130,19 @@ const APMCBiddingSchedule = () => {
           dateTime: s.dateTime,
           status: s.status.toLowerCase(),
           duration: s.duration || 60,
-          // backend returns _count.registrations; transformed as number in 'participants'
-          registeredFarmers: typeof s.participants === 'number' ? s.participants : (s.participants?.length || 0),
-          registeredBuyers: 0,
-          lastHighestBid: '2500',
-          avgPrice: '2300',
+          registeredFarmers:
+            typeof s.farmerCount === 'number'
+              ? s.farmerCount
+              : (typeof s.participants === 'number' ? s.participants : (s.participants?.length || 0)),
+          registeredBuyers: typeof s.buyerCount === 'number' ? s.buyerCount : 0,
+          wonStats: s.wonStats || {
+            hasWonAuctions: false,
+            lastHighestBid: null,
+            highestWonLot: null,
+            avgPrice7d: null,
+            wonAuctionsCount: 0,
+            wonPricesByApmc: []
+          },
           mentor: 'APMC Officer',
           spotPrice: 50
         }));
@@ -353,7 +362,11 @@ const APMCBiddingSchedule = () => {
   };
 
   const filteredSchedules = selectedProduct
-    ? apmcSchedules.filter(schedule => schedule.product.toLowerCase() === selectedProduct.toLowerCase())
+    ? apmcSchedules.filter(schedule => {
+        const p = (schedule.product || '').toLowerCase();
+        const sel = selectedProduct.toLowerCase();
+        return p === sel || p === 'general' || p === 'mixed';
+      })
     : apmcSchedules;
 
   return (
@@ -472,19 +485,73 @@ const APMCBiddingSchedule = () => {
                     </div>
                   </div>
 
-                  {/* Price Info */}
-                  <div className="bg-amber-50/70 border border-amber-200/60 p-4 rounded-lg mb-6">
-                    <div className="flex justify-between items-center">
-                      <div>
-                        <div className="text-xs text-gray-600 font-medium uppercase tracking-wider">Last Highest Bid</div>
-                        <div className="text-xl font-bold text-green-700">₹{schedule.lastHighestBid}/qtl</div>
+                  {/* Real Cross-APMC Won Auction Price Info */}
+                  {schedule.wonStats?.hasWonAuctions ? (
+                    <div className="bg-amber-50/70 border border-amber-200/60 p-4 rounded-lg mb-6 space-y-3">
+                      <div className="flex justify-between items-start gap-4">
+                        <div>
+                          <div className="text-xs text-gray-600 font-medium uppercase tracking-wider">
+                            Highest Won Auction (All APMCs)
+                          </div>
+                          <div className="text-xl font-bold text-green-700">
+                            ₹{Number(schedule.wonStats.lastHighestBid).toLocaleString('en-IN')}
+                          </div>
+                          {schedule.wonStats.highestWonLot && (
+                            <div className="text-[11px] text-gray-600 mt-0.5">
+                              {schedule.wonStats.highestWonLot.title} ({schedule.wonStats.highestWonLot.quantity} {schedule.wonStats.highestWonLot.unit}) • {schedule.wonStats.highestWonLot.apmcName}
+                            </div>
+                          )}
+                        </div>
+                        <div className="text-right">
+                          <div className="text-xs text-gray-600 font-medium uppercase tracking-wider">
+                            Avg Won Price (7 Days)
+                          </div>
+                          <div className="text-xl font-bold text-blue-700">
+                            {schedule.wonStats.avgPrice7d != null
+                              ? `₹${Number(schedule.wonStats.avgPrice7d).toLocaleString('en-IN')}`
+                              : 'No sales in 7d'}
+                          </div>
+                          <div className="text-[11px] text-gray-500 mt-0.5">
+                            {schedule.wonStats.wonAuctionsCount} won {schedule.wonStats.wonAuctionsCount === 1 ? 'auction' : 'auctions'} total
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-right">
-                        <div className="text-xs text-gray-600 font-medium uppercase tracking-wider">Avg Price (7 days)</div>
-                        <div className="text-xl font-bold text-blue-700">₹{schedule.avgPrice}/qtl</div>
-                      </div>
+
+                      {schedule.wonStats.wonPricesByApmc?.length > 0 && (
+                        <div className="pt-2.5 border-t border-amber-200/70">
+                          <div className="text-[11px] font-semibold text-gray-600 uppercase tracking-wider mb-1.5">
+                            Won Auction Prices Across APMCs ({selectedProduct || schedule.product})
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {schedule.wonStats.wonPricesByApmc.map((apmcStat) => (
+                              <div
+                                key={apmcStat.apmcId}
+                                className="bg-white/90 border border-amber-200 rounded-md px-2.5 py-1.5 text-xs flex items-center gap-1.5 shadow-2xs"
+                              >
+                                <span className="font-semibold text-gray-800">{apmcStat.apmcName}:</span>
+                                <span className="font-bold text-green-700">
+                                  ₹{Number(apmcStat.latestPrice).toLocaleString('en-IN')}
+                                </span>
+                                <span className="text-[10px] text-gray-500">
+                                  ({apmcStat.latestLotTitle} • Top ₹{Number(apmcStat.highestPrice).toLocaleString('en-IN')})
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
+                  ) : (
+                    <div className="bg-gray-50 border border-gray-200 p-4 rounded-lg mb-6 text-center">
+                      <div className="text-xs font-semibold text-gray-700 uppercase tracking-wider">
+                        No Auctions on Any APMC for This Produce
+                      </div>
+                      <p className="text-xs text-gray-500 mt-1">
+                        No won auctions have been recorded across any APMC for{' '}
+                        <span className="font-semibold text-gray-700">{selectedProduct || schedule.product}</span> yet.
+                      </p>
+                    </div>
+                  )}
 
                   {/* Mentor Info */}
                   <div className="flex items-center mb-6 p-3 bg-blue-50/60 border border-blue-100 rounded-lg">
@@ -510,7 +577,7 @@ const APMCBiddingSchedule = () => {
                         {buttonConfig.text}
                       </button>
                       <button
-                        onClick={() => handleViewBidHistory(schedule.id)}
+                        onClick={() => handleViewBidHistory(schedule.apmcId || schedule.id)}
                         className="flex-1 bg-gray-100 text-gray-800 hover:bg-gray-200 border border-gray-300 px-4 py-2.5 rounded-lg transition-colors font-medium text-sm flex items-center justify-center gap-1.5"
                       >
                         <BarChart3 size={16} className="text-gray-600" /> Bid History

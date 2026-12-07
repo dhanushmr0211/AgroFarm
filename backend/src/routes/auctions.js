@@ -84,32 +84,167 @@ router.get('/my-booking-requests', authenticateToken, authorizeRoles('FARMER', '
 // Get all sessions (Admin, Farmer, Buyer) - MOVED TO TOP
 router.get('/sessions', authenticateToken, authorizeRoles('ADMIN', 'FARMER', 'BUYER'), async (req, res) => {
   try {
-    const { status, apmcId } = req.query;
+    const { status, apmcId, product } = req.query;
     const where = {};
     if (status) where.status = status;
     if (apmcId) where.apmcId = apmcId;
 
-    const sessions = await prisma.auctionSession.findMany({
-      where: Object.keys(where).length > 0 ? where : undefined,
-      include: {
-        apmc: { select: { name: true, location: true } },
-        registrations: { select: { id: true } },
-        _count: { select: { registrations: true } }
-      },
-      orderBy: { startTime: 'desc' }
-    });
+    const [sessions, wonAuctionLots] = await Promise.all([
+      prisma.auctionSession.findMany({
+        where: Object.keys(where).length > 0 ? where : undefined,
+        include: {
+          apmc: { select: { id: true, name: true, location: true } },
+          registrations: { select: { id: true, role: true, status: true } },
+          _count: { select: { registrations: true } }
+        },
+        orderBy: { startTime: 'desc' }
+      }),
+      prisma.produce.findMany({
+        where: {
+          winningBidId: { not: null },
+          status: { in: ['SOLD', 'COMPLETED'] },
+          apmcId: { not: null },
+          winningBid: { is: { status: 'WON' } }
+        },
+        select: {
+          id: true,
+          title: true,
+          category: true,
+          quantity: true,
+          unit: true,
+          currentBid: true,
+          apmcId: true,
+          auctionEndTime: true,
+          updatedAt: true,
+          apmc: { select: { id: true, name: true, location: true } },
+          winningBid: { select: { amount: true, createdAt: true } }
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 500
+      })
+    ]);
 
-    const sessionsWithCounts = sessions.map(session => ({
-      ...session,
-      participants: session.registrations,
-      participantCount: session._count?.registrations || session.registrations?.length || 0,
-      // Computed fields for frontend display
-      title: `${session.apmc?.name || 'APMC'} Auction Session`,
-      description: `Auction session at ${session.apmc?.name || 'APMC'}`,
-      dateTime: session.startTime,
-      duration: Math.round((new Date(session.endTime) - new Date(session.startTime)) / 60000), // Duration in minutes
-      maxParticipants: (session.capacityFarmers || 0) + (session.capacityBuyers || 0)
-    }));
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const explicitProduct = product ? String(product).trim().toLowerCase() : '';
+
+    const computeWonStats = (sessionCategory) => {
+      const cat = String(sessionCategory || '').trim().toLowerCase();
+      const filterKey = explicitProduct || cat;
+      const isGeneric = !filterKey || ['general', 'all', 'mixed'].includes(filterKey);
+
+      const matching = isGeneric
+        ? wonAuctionLots
+        : wonAuctionLots.filter((lot) => {
+            const lotCat = (lot.category || '').toLowerCase();
+            const lotTitle = (lot.title || '').toLowerCase();
+            return lotCat === filterKey || lotTitle.includes(filterKey);
+          });
+
+      if (matching.length === 0) {
+        return {
+          hasWonAuctions: false,
+          lastHighestBid: null,
+          highestWonLot: null,
+          avgPrice7d: null,
+          wonAuctionsCount: 0,
+          wonPricesByApmc: []
+        };
+      }
+
+      let highestLot = null;
+      let lastHighestBid = -Infinity;
+      let sum7d = 0;
+      let count7d = 0;
+      const byApmc = new Map();
+
+      for (const lot of matching) {
+        const price = Number(lot.winningBid?.amount ?? lot.currentBid ?? 0);
+        if (!Number.isFinite(price) || price <= 0) continue;
+
+        const wonTime = new Date(lot.winningBid?.createdAt || lot.updatedAt || lot.auctionEndTime).getTime();
+
+        if (price > lastHighestBid) {
+          lastHighestBid = price;
+          highestLot = {
+            produceId: lot.id,
+            title: lot.title,
+            category: lot.category,
+            amount: price,
+            quantity: lot.quantity,
+            unit: lot.unit || 'kg',
+            apmcId: lot.apmcId,
+            apmcName: lot.apmc?.name || 'APMC'
+          };
+        }
+
+        if (wonTime >= sevenDaysAgo) {
+          sum7d += price;
+          count7d += 1;
+        }
+
+        const apmcKey = lot.apmcId;
+        const existing = byApmc.get(apmcKey);
+        if (!existing) {
+          byApmc.set(apmcKey, {
+            apmcId: lot.apmcId,
+            apmcName: lot.apmc?.name || 'APMC',
+            location: lot.apmc?.location || '',
+            highestPrice: price,
+            latestPrice: price,
+            latestLotTitle: lot.title,
+            latestQuantity: lot.quantity,
+            latestUnit: lot.unit || 'kg',
+            wonCount: 1
+          });
+        } else {
+          existing.wonCount += 1;
+          if (price > existing.highestPrice) {
+            existing.highestPrice = price;
+          }
+        }
+      }
+
+      if (!highestLot) {
+        return {
+          hasWonAuctions: false,
+          lastHighestBid: null,
+          highestWonLot: null,
+          avgPrice7d: null,
+          wonAuctionsCount: 0,
+          wonPricesByApmc: []
+        };
+      }
+
+      return {
+        hasWonAuctions: true,
+        lastHighestBid,
+        highestWonLot: highestLot,
+        avgPrice7d: count7d > 0 ? Math.round(sum7d / count7d) : null,
+        wonAuctionsCount: matching.length,
+        wonPricesByApmc: Array.from(byApmc.values()).sort((a, b) => b.highestPrice - a.highestPrice)
+      };
+    };
+
+    const sessionsWithCounts = sessions.map((session) => {
+      const bookedRegs = (session.registrations || []).filter((r) => r.status !== 'CANCELLED');
+      const farmerCount = bookedRegs.filter((r) => r.role === 'FARMER').length;
+      const buyerCount = bookedRegs.filter((r) => r.role === 'BUYER').length;
+
+      return {
+        ...session,
+        participants: session.registrations,
+        participantCount: session._count?.registrations || session.registrations?.length || 0,
+        farmerCount,
+        buyerCount,
+        wonStats: computeWonStats(session.category),
+        // Computed fields for frontend display
+        title: `${session.apmc?.name || 'APMC'} Auction Session`,
+        description: `Auction session at ${session.apmc?.name || 'APMC'}`,
+        dateTime: session.startTime,
+        duration: Math.round((new Date(session.endTime) - new Date(session.startTime)) / 60000), // Duration in minutes
+        maxParticipants: (session.capacityFarmers || 0) + (session.capacityBuyers || 0)
+      };
+    });
 
     res.json(sessionsWithCounts);
   } catch (error) {
@@ -589,11 +724,12 @@ router.get('/bid-history', authenticateToken, async (req, res) => {
     const rangeDays = range === '90days' ? 90 : range === '30days' ? 30 : 7;
     const since = new Date(Date.now() - rangeDays * 24 * 60 * 60 * 1000);
 
-    // Fetch completed sessions for given APMC and optional product
+    // Fetch completed/sold auctions for given APMC and optional product
     const sessions = await prisma.produce.findMany({
       where: {
         apmcId,
-        status: 'COMPLETED',
+        status: { in: ['COMPLETED', 'SOLD'] },
+        winningBidId: { not: null },
         auctionEndTime: { gte: since },
         ...(product && { category: product.toUpperCase() })
       },
