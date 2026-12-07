@@ -6,7 +6,7 @@ const escrowService = require('../services/escrowService');
 const { EscrowError } = escrowService;
 
 // Get wallet balance and escrow summary
-router.get('/', authenticateToken, async (req, res) => {
+const getWalletSummaryHandler = async (req, res) => {
   try {
     const summary = await escrowService.getWalletSummary(req.user.id, req.user.role);
 
@@ -21,7 +21,10 @@ router.get('/', authenticateToken, async (req, res) => {
       message: 'Failed to fetch wallet details'
     });
   }
-});
+};
+
+router.get('/', authenticateToken, getWalletSummaryHandler);
+router.get('/balance', authenticateToken, getWalletSummaryHandler);
 
 // Get transaction history
 router.get('/transactions', authenticateToken, async (req, res) => {

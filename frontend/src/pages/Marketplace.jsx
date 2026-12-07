@@ -151,9 +151,9 @@ export default function Marketplace() {
     if (!isAuthenticated) return
     try {
       setLoadingWallet(true)
-      const res = await api.get('/wallet/balance')
+      const res = await api.get('/wallet')
       if (res.success && res.data) {
-        setWalletBalance(res.data.balance || 0)
+        setWalletBalance(Number(res.data.balance) || 0)
       }
     } catch (err) {
       console.error('Failed to fetch wallet balance', err)
@@ -165,6 +165,14 @@ export default function Marketplace() {
   useEffect(() => {
     fetchApmcs()
   }, [])
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchBuyerWallet()
+    } else {
+      setWalletBalance(0)
+    }
+  }, [isAuthenticated])
 
   useEffect(() => {
     fetchMarketplaceItems()
@@ -687,76 +695,88 @@ export default function Marketplace() {
               </div>
 
               {/* Escrow Wallet Balance Check */}
-              <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-3">
-                <div className="flex items-center justify-between text-xs font-bold text-emerald-950">
-                  <span className="flex items-center gap-1.5">
-                    <Wallet size={16} className="text-emerald-600" /> Your Available Wallet Balance
-                  </span>
-                  <span className="text-sm font-extrabold text-emerald-800">
-                    ₹{walletBalance.toLocaleString('en-IN')}
-                  </span>
-                </div>
+              {(() => {
+                const purchaseTotal = selectedProduceForBuy.effectivePrice || selectedProduceForBuy.basePrice || 0
+                return (
+                  <>
+                    <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-3">
+                      <div className="flex items-center justify-between text-xs font-bold text-emerald-950">
+                        <span className="flex items-center gap-1.5">
+                          <Wallet size={16} className="text-emerald-600" /> Your Available Wallet Balance
+                        </span>
+                        <span className="text-sm font-extrabold text-emerald-800">
+                          {loadingWallet ? 'Checking...' : `₹${walletBalance.toLocaleString('en-IN')}`}
+                        </span>
+                      </div>
 
-                {walletBalance < selectedProduceForBuy.effectivePrice ? (
-                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 space-y-2">
-                    <div className="flex items-center gap-1.5 font-bold">
-                      <AlertTriangle size={15} className="text-red-600 flex-shrink-0" />
-                      <span>Insufficient wallet balance</span>
+                      {loadingWallet ? (
+                        <div className="flex items-center gap-1.5 text-xs text-gray-600">
+                          <RefreshCw size={14} className="animate-spin text-emerald-600" />
+                          <span>Verifying wallet balance...</span>
+                        </div>
+                      ) : walletBalance < purchaseTotal ? (
+                        <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 space-y-2">
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <AlertTriangle size={15} className="text-red-600 flex-shrink-0" />
+                            <span>Insufficient wallet balance</span>
+                          </div>
+                          <p>
+                            You need ₹{(purchaseTotal - walletBalance).toLocaleString('en-IN')} more to complete this direct purchase.
+                          </p>
+                          <Link
+                            to="/wallet"
+                            className="inline-flex items-center gap-1 font-bold text-red-700 hover:text-red-900 underline"
+                          >
+                            Top Up Wallet Now <ArrowRight size={13} />
+                          </Link>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5 text-xs text-emerald-800">
+                          <CheckCircle size={15} className="text-emerald-600 flex-shrink-0" />
+                          <span>Balance sufficient. Payment will be locked safely in Escrow.</span>
+                        </div>
+                      )}
                     </div>
-                    <p>
-                      You need ₹{(selectedProduceForBuy.effectivePrice - walletBalance).toLocaleString('en-IN')} more to complete this direct purchase.
-                    </p>
-                    <Link
-                      to="/wallet"
-                      className="inline-flex items-center gap-1 font-bold text-red-700 hover:text-red-900 underline"
-                    >
-                      Top Up Wallet Now <ArrowRight size={13} />
-                    </Link>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5 text-xs text-emerald-800">
-                    <CheckCircle size={15} className="text-emerald-600 flex-shrink-0" />
-                    <span>Balance sufficient. Payment will be locked safely in Escrow.</span>
-                  </div>
-                )}
-              </div>
 
-              {/* Escrow Protection Promise */}
-              <div className="text-xs text-gray-500 bg-gray-50 p-3 rounded-xl border border-gray-200 flex gap-2">
-                <ShieldCheck size={18} className="text-emerald-600 flex-shrink-0 mt-0.5" />
-                <p>
-                  <strong>100% Escrow Protection:</strong> The seller is notified to dispatch immediately. The funds are released to the farmer ONLY after you confirm delivery inspection.
-                </p>
-              </div>
+                    {/* Escrow Protection Promise */}
+                    <div className="text-xs text-gray-500 bg-gray-50 p-3 rounded-xl border border-gray-200 flex gap-2">
+                      <ShieldCheck size={18} className="text-emerald-600 flex-shrink-0 mt-0.5" />
+                      <p>
+                        <strong>100% Escrow Protection:</strong> The seller is notified to dispatch immediately. The funds are released to the farmer ONLY after you confirm delivery inspection.
+                      </p>
+                    </div>
 
-              {/* Action Buttons */}
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="button"
-                  disabled={isPurchasing || walletBalance < selectedProduceForBuy.effectivePrice}
-                  onClick={handleConfirmPurchase}
-                  className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-4 rounded-xl text-sm transition-colors shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-                >
-                  {isPurchasing ? (
-                    <>
-                      <RefreshCw size={16} className="animate-spin" />
-                      <span>Processing Escrow...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Check size={16} />
-                      <span>Pay ₹{selectedProduceForBuy.effectivePrice?.toLocaleString('en-IN')} (Escrow)</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedProduceForBuy(null)}
-                  className="px-4 py-3 bg-gray-100 text-gray-700 font-semibold rounded-xl hover:bg-gray-200 transition text-sm"
-                >
-                  Cancel
-                </button>
-              </div>
+                    {/* Action Buttons */}
+                    <div className="flex gap-3 pt-2">
+                      <button
+                        type="button"
+                        disabled={isPurchasing || loadingWallet || walletBalance < purchaseTotal}
+                        onClick={handleConfirmPurchase}
+                        className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-4 rounded-xl text-sm transition-colors shadow-md disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                      >
+                        {isPurchasing ? (
+                          <>
+                            <RefreshCw size={16} className="animate-spin" />
+                            <span>Processing Escrow...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Check size={16} />
+                            <span>Pay ₹{purchaseTotal.toLocaleString('en-IN')} (Escrow)</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProduceForBuy(null)}
+                        className="px-4 py-3 bg-gray-100 text-gray-700 font-semibold rounded-xl hover:bg-gray-200 transition text-sm"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </>
+                )
+              })()}
             </div>
           </div>
         </div>
