@@ -692,7 +692,7 @@ const FarmerDashboard = () => {
                       <p className="text-purple-700 text-sm mt-1">Get AI-powered insights on produce prices.</p>
                     </div>
                     <a
-                      href="http://10.81.203.121:8501"
+                      href="https://crop-price-predictor-drab.vercel.app"
                       target="_blank"
                       rel="noopener noreferrer"
                       className="bg-purple-600 text-white px-4 py-2 rounded-lg hover:bg-purple-700 transition-colors flex items-center"
